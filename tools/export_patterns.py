@@ -6,6 +6,8 @@ generated file is out of date:
 
   python3 tools/export_patterns.py
 """
+from __future__ import annotations
+
 import json
 import pathlib
 import re
@@ -21,6 +23,8 @@ OUT = ROOT / "web" / "skill-guard-patterns.js"
 
 
 def rx(pattern: re.Pattern[str]) -> dict:
+    # Every pattern must use ASCII semantics (re.A), which is what a JavaScript regex without "u" has.
+    assert pattern.flags & re.ASCII or not pattern.flags & re.IGNORECASE, pattern.pattern[:40]
     flags = ("i" if pattern.flags & re.IGNORECASE else "") + ("m" if pattern.flags & re.MULTILINE else "") \
         + ("s" if pattern.flags & re.DOTALL else "")
     return {"source": pattern.pattern, "flags": flags}
@@ -34,7 +38,10 @@ def patterns() -> dict:
         "noise": rx(concealment._NOISE),
         "signals": [{"label": label, **rx(p)} for label, p in review.SIGNALS],
         "domain": rx(review._DOMAIN),
-        "frontmatter": rx(review._FM),
+        "fieldKey": rx(concealment._FIELD_KEY),
+        "jsWhitespace": "".join(sorted(concealment._JS_WS)),
+        "nameOpen": rx(review._NAME_OPEN),
+        "nameLine": rx(review._NAME_LINE),
         "codeSuffixes": sorted(concealment.CODE_SUFFIXES),
         "textSuffixes": sorted(concealment.TEXT_SUFFIXES),
         "scriptSuffixes": sorted(review.SCRIPT_SUFFIXES),
@@ -42,6 +49,8 @@ def patterns() -> dict:
         "maxFileBytes": concealment.MAX_FILE_BYTES,
         "maxFiles": concealment.MAX_FILES,
         "maxTotalBytes": concealment.MAX_TOTAL_BYTES,
+        "maxEntries": concealment.MAX_ENTRIES,
+        "maxHashBytes": concealment.MAX_HASH_BYTES,
     }
 
 

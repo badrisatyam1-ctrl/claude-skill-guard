@@ -4,8 +4,10 @@
 // checks that this file and the Python scripts give the same result on the same skill.
 //
 // API: SkillGuardScanner.analyze(files) -> Promise<result>; SkillGuardScanner.accepts(path) -> bool (worth reading?)
-//   files:  [{ path: "scripts/install.sh", bytes: Uint8Array }]   paths relative to the skill folder, "/" separators
-//   result: { sha, files, scripts, signals: [[label, "file:line"]], domains, hits, notes, description, allowedTools }
+//   files:  [{ path: "scripts/install.sh", bytes: Uint8Array }]   every file of the skill (images and binaries
+//           too: they count in the SHA-256), paths relative to the skill folder, "/" separators
+//   result: { sha, files, scripts, signals: [[label, "file:line"]], domains, hits, notes, readNotes, complete,
+//             description, allowedTools }
 (function (root, factory) {
   if (typeof module === "object" && module.exports) {
     module.exports = factory(require("./skill-guard-patterns.js"), require("crypto").webcrypto);
@@ -23,14 +25,61 @@
   var NOISE = rx(P.noise, "g");
   var SIGNALS = P.signals.map(function (s) { return { label: s.label, re: rx(s) }; });
   var DOMAIN = rx(P.domain, "g");
-  var FRONTMATTER = rx(P.frontmatter, "y");  // Python re.match: anchored at the start
+  var FIELD_KEY = new RegExp("^(?:" + P.fieldKey.source + ")", P.fieldKey.flags);  // Python re.match
+  var JS_WS = new Set(P.jsWhitespace);
+  var NAME_OPEN = rx(P.nameOpen, "y");
+  var NAME_LINE = new RegExp("^(?:" + P.nameLine.source + ")$", P.nameLine.flags);  // Python fullmatch
+  // _blank_name(): the first plain name line of a closed frontmatter, blanked in one pass.
+  function blankName(text) {
+    NAME_OPEN.lastIndex = 0;
+    var m = NAME_OPEN.exec(text);
+    if (!m) return text;
+    var pos = m[0].length, found = null;
+    for (;;) {
+      var end = text.indexOf("\n", pos);
+      if (end < 0) return text;
+      var line = text.slice(pos, end);
+      if (line.slice(0, 3) === "---") return found ? text.slice(0, found[0]) + " ".repeat(found[1] - found[0]) + text.slice(found[1]) : text;
+      var bare = line.slice(-1) === "\r" ? line.slice(0, -1) : line;
+      if (!found && NAME_LINE.test(bare)) found = [pos, pos + bare.length];
+      pos = end + 1;
+    }
+  }
   var TEXT = new Set(P.textSuffixes), CODE = new Set(P.codeSuffixes), SCRIPT = new Set(P.scriptSuffixes);
   var SKIP = new Set(P.skipDirs);
   // Python's \s and str.split() also treat \x1c-\x1f and \x85 as whitespace.
   var WS = /[\s\x1c-\x1f\x85]/g, WS_RUN = /[\s\x1c-\x1f\x85]+/;
-  var decoder = new TextDecoder("utf-8");
+  var decoder = new TextDecoder("utf-8", { ignoreBOM: true });  // the BOM is dropped below, as in Python
 
-  function decode(bytes) { return decoder.decode(bytes).replace(/�/g, ""); }  // like errors="ignore"
+  // Like decode_kept() in Python: U+FFFD kept, a leading BOM dropped. Used to find the frontmatter.
+  var keptDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  function decodeKept(bytes) {
+    var text = keptDecoder.decode(bytes);
+    return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  }
+  // Like decode() in Python: invalid bytes and U+FFFD dropped; TextDecoder already drops a leading BOM.
+  function decode(bytes) {
+    var text = decoder.decode(bytes).replace(/\uFFFD/g, "");
+    return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  }
+
+  function utf8(text) { return new TextEncoder().encode(text); }
+
+  // Python sorts strings by code point; JavaScript's < compares UTF-16 units.
+  function byCodePoint(a, b) {
+    var i = 0, j = 0;
+    while (i < a.length && j < b.length) {
+      var x = a.codePointAt(i), y = b.codePointAt(j);
+      if (x !== y) return x < y ? -1 : 1;
+      i += x > 0xffff ? 2 : 1;
+      j += y > 0xffff ? 2 : 1;
+    }
+    return (a.length - i) - (b.length - j) < 0 ? -1 : (a.length - i) === (b.length - j) ? 0 : 1;
+  }
+
+  function hex(buf) {
+    return Array.prototype.map.call(new Uint8Array(buf), function (b) { return ("0" + b.toString(16)).slice(-2); }).join("");
+  }
 
   function suffix(path) {  // pathlib's PurePath.suffix
     var name = path.split("/").pop();
@@ -40,8 +89,8 @@
 
   function show(text, limit) {  // _show(): no control characters, bounded length
     limit = limit || 80;
-    text = text.replace(/[\x00-\x1f\x7f]/g, "?");
-    return text.length <= limit ? text : text.slice(0, limit - 1) + "...";
+    var chars = Array.from(text.replace(/[\x00-\x1f\x7f]/g, "?"));  // code points, as Python counts
+    return chars.length <= limit ? chars.join("") : chars.slice(0, limit - 1).join("") + "...";
   }
 
   function lineAt(text, index) {
@@ -54,7 +103,8 @@
   function accepts(path) {
     var parts = path.split("/");
     for (var i = 0; i < parts.length - 1; i++) if (SKIP.has(parts[i])) return false;
-    return !SKIP.has(parts[parts.length - 1]) && TEXT.has(suffix(path));
+    var name = parts[parts.length - 1];
+    return !SKIP.has(name) && TEXT.has(suffix(path));
   }
 
   function textFiles(files) {
@@ -63,35 +113,186 @@
 
   // _files() order: depth-first with a stack; each folder's entries sorted, files yielded as they come.
   function walkOrder(files) {
-    var tree = { dirs: {}, files: {} };
+    // Object.create(null): a file or folder named "constructor" or "__proto__" is just a name here.
+    function node() { return { dirs: Object.create(null), files: Object.create(null) }; }
+    var tree = node();
     files.forEach(function (f) {
-      var parts = f.path.split("/"), node = tree;
-      for (var i = 0; i < parts.length - 1; i++) node = node.dirs[parts[i]] = node.dirs[parts[i]] || { dirs: {}, files: {} };
-      node.files[parts[parts.length - 1]] = f;
+      var parts = f.path.split("/"), node2 = tree;
+      for (var i = 0; i < parts.length - 1; i++) node2 = node2.dirs[parts[i]] = node2.dirs[parts[i]] || node();
+      node2.files[parts[parts.length - 1]] = f;
     });
     var out = [], stack = [tree];
     while (stack.length) {
-      var node = stack.pop();
-      var names = Object.keys(node.dirs).concat(Object.keys(node.files)).sort();
+      var cur = stack.pop();
+      var names = Object.keys(cur.dirs).concat(Object.keys(cur.files)).sort(byCodePoint);
+      if (cur === tree && cur.files["SKILL.md"] && !cur.dirs["SKILL.md"]) {  // the skill's own SKILL.md first
+        names = ["SKILL.md"].concat(names.filter(function (n) { return n !== "SKILL.md"; }));
+      }
       names.forEach(function (name) {
-        if (node.dirs[name]) stack.push(node.dirs[name]);
-        else out.push(node.files[name]);
+        if (cur.dirs[name]) stack.push(cur.dirs[name]);
+        else out.push(cur.files[name]);
       });
     }
     return out;
   }
-
+  var UNREAD = "unknown (written in a way the guard does not read for sure: check the file)";
+  // fm_block() and fm_fields() in check_skill_concealment.py, line for line.
+  function fmBlock(head) {
+    if (head.slice(0, 3) !== "---") return null;
+    var j = 3;
+    while (j < head.length && JS_WS.has(head[j])) j++;
+    var start = head.lastIndexOf("\n", j - 1) + 1;
+    if (start <= 3) return null;
+    var end = head.indexOf("---", start);
+    return end < 0 ? false : head.slice(start, end);
+  }
+  // Python's str.strip(): its whitespace, which is not JavaScript's (no BOM, but \x1c-\x1f and \x85).
+  var PY_WS = "[\\t\\n\\v\\f\\r\\x1c-\\x1f \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]";
+  var PY_STRIP = new RegExp("^" + PY_WS + "+|" + PY_WS + "+$", "g");
+  function pyStrip(s) { return s.replace(PY_STRIP, ""); }
+  // _value_over_lines(), _scalar() and their helpers in check_skill_concealment.py.
+  var BLOCK_SCALAR = /^[|>](?:[1-9][-+]?|[-+][1-9]?)?$/;
+  var COMMENT = /(?:^|[ \t])#/;
+  var QUOTED_END = /^[ \t]*(?:[ \t]#.*)?$/;
+  var NULLS = ["", "~", "null", "Null", "NULL"];
+  function hasComment(value) {  // _has_comment()
+    if (value[0] !== "'" && value[0] !== '"') return COMMENT.test(value);
+    var q = value[0], i = 1;
+    while (i < value.length) {
+      if (value[i] === "\\" && q === '"') { i += 2; continue; }
+      if (value[i] === q) {
+        if (q === "'" && value[i + 1] === "'") { i += 2; continue; }
+        return value.slice(i + 1).indexOf("#") >= 0;
+      }
+      i++;
+    }
+    return false;
+  }
+  function uncomment(value) {
+    var m = COMMENT.exec(value);
+    return m ? value.slice(0, m.index).replace(new RegExp(PY_WS + "+$"), "") : value;
+  }
+  function allRead(values) { return values.indexOf(undefined) >= 0 ? undefined : values; }
+  function flowList(text) {  // _flow()
+    var items = [], current = "", quote = "", i = 1;
+    while (i < text.length - 1) {
+      var ch = text[i];
+      if (quote) {
+        current += ch;
+        if (ch === "\\" && quote === '"') { current += text.slice(i + 1, i + 2); i++; }
+        else if (ch === quote) quote = "";
+      } else if (ch === "'" || ch === '"') { quote = ch; current += ch; }
+      else if ("[]{}".indexOf(ch) >= 0) return undefined;
+      else if (ch === ",") { items.push(current); current = ""; }
+      else current += ch;
+      i++;
+    }
+    if (quote) return undefined;
+    items.push(current);
+    return allRead(items.filter(function (x) { return pyStrip(x); }).map(function (x) { return scalar(pyStrip(x)); }));
+  }
+  function valueOverLines(value, more) {
+    var items = more.filter(function (m) { return m[0] !== "#"; });
+    if (!value && items.length && items.every(function (m) { return m.indexOf("- ") === 0; }))
+      return allRead(items.map(function (m) { return scalar(pyStrip(m.slice(2))); }));
+    if (BLOCK_SCALAR.test(uncomment(value))) return more.join(" ");
+    if (more.some(function (m) { return m[0] === "#"; })) return undefined;
+    var flow = more.join(" ");
+    if (!value && flow[0] === "[" && uncomment(flow).slice(-1) === "]") return flowList(uncomment(flow));
+    var parts = (value ? [value] : []).concat(more);
+    if (parts[0][0] === "'" || parts[0][0] === '"') {
+      var joined = parts[0];
+      for (var p = 1; p < parts.length; p++) {
+        var trail = joined.length - joined.replace(/\\+$/, "").length;
+        joined = parts[0][0] === '"' && trail % 2 === 1 ? joined.slice(0, -1) + parts[p] : joined + " " + parts[p];
+      }
+      return scalar(joined);
+    }
+    if (value && "*&!".indexOf(value[0]) >= 0 || more.some(function (m) {
+      var k = FIELD_KEY.exec(m);
+      return (k && k[0].length === m.length) || /^(?:- |[\[{&*!|>])/.test(m);
+    })) return undefined;
+    var plain = pyStrip(parts.join(" "));
+    return COMMENT.test(plain) ? undefined : plain;
+  }
+  var ESCAPES = { "0": "\0", a: "\x07", b: "\b", t: "\t", "\t": "\t", n: "\n", v: "\v", f: "\f", r: "\r",
+    e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", N: "\x85", _: "\xa0", L: "\u2028", P: "\u2029" };
+  var HEX = { x: 2, u: 4, U: 8 };
+  function has(obj, key) { return Object.prototype.hasOwnProperty.call(obj, key); }
+  function scalar(value) {
+    if (value && "*&!".indexOf(value[0]) >= 0) return undefined;
+    if (value[0] !== "'" && value[0] !== '"') {
+      var plain = uncomment(value);
+      return NULLS.indexOf(plain) >= 0 ? "" : plain;
+    }
+    var q = value[0], out = "", i = 1;
+    while (i < value.length) {
+      var ch = value[i];
+      if (ch === q) {
+        if (q === "'" && value[i + 1] === "'") { out += "'"; i += 2; continue; }
+        return QUOTED_END.test(value.slice(i + 1)) ? out : undefined;
+      }
+      if (q === "'" || ch !== "\\") { out += ch; i++; continue; }
+      var next = value.slice(i + 1, i + 2);
+      if (next && has(ESCAPES, next)) { out += ESCAPES[next]; i += 2; }
+      else if (next && has(HEX, next)) {
+        var digits = value.slice(i + 2, i + 2 + HEX[next]);
+        if (digits.length !== HEX[next] || !/^[0-9A-Fa-f]+$/.test(digits)) return undefined;
+        var code = parseInt(digits, 16);
+        if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return undefined;
+        out += String.fromCodePoint(code);
+        i += 2 + HEX[next];
+      } else return undefined;
+    }
+    return undefined;
+  }
+  function fmFields(head) {
+    var body = fmBlock(head);
+    if (body === null) return {};
+    if (body === false) return null;
+    body = body.replace(/\r\n/g, "\n");
+    if (/[\r\x85\u2028\u2029]/.test(body) || /^[ ]*\t/m.test(body)) return null;
+    var lines = [], crossedAt = [], afterComment = false;
+    body.split("\n").forEach(function (ln) {
+      if (ln[0] === "#") afterComment = true;
+      else if (pyStrip(ln)) { lines.push(ln); crossedAt.push(afterComment); afterComment = false; }
+    });
+    if (lines.length && lines[0][0] === " ") return null;
+    var out = Object.create(null), i = 0;
+    while (i < lines.length) {
+      var k = FIELD_KEY.exec(lines[i]);
+      if (!k || k[0].length !== lines[i].length || k[2] in out) return null;
+      var value = pyStrip(k[3] || ""), more = [], crossed = false;
+      i++;
+      while (i < lines.length && (lines[i][0] === " " || !value && lines[i].indexOf("- ") === 0)) {
+        more.push(pyStrip(lines[i]));
+        crossed = crossed || crossedAt[i];
+        i++;
+      }
+      var bare = uncomment(value);
+      if (more.length && value && crossed) value = undefined;  // a value begun on the key's line, with a "#" line inside it
+      else if (more.length) value = valueOverLines(value, more);
+      else if (hasComment(value) && !BLOCK_SCALAR.test(bare)) { /* the whole line, comment included */ }
+      else if (BLOCK_SCALAR.test(bare)) value = "";
+      else if (bare[0] === "[" && bare.slice(-1) === "]") value = flowList(bare);
+      else value = scalar(value);
+      out[k[2]] = value;
+    }
+    return out;
+  }
   function frontmatter(files) {
     var md = files.find(function (f) { return f.path === "SKILL.md"; });
     if (!md) return {};
-    var head = decode(md.bytes).slice(0, 8000);
-    FRONTMATTER.lastIndex = 0;
-    var m = FRONTMATTER.exec(head);
-    if (!m) return {};
+    var fields = fmFields(decodeKept(md.bytes.subarray(0, 65536)));
     var out = {};
     ["description", "allowed-tools"].forEach(function (key) {
-      var k = new RegExp("^" + key + ":\\s*(.+)$", "m").exec(m[1]);
-      if (k) out[key] = k[1].trim().replace(/^['"]+|['"]+$/g, "");
+      var value = fields === null ? UNREAD : (key in fields ? fields[key] : "");
+      if (Array.isArray(value)) {
+        var items = value.filter(Boolean);
+        value = items.slice(0, 50).join(", ") + (items.length > 50 ? " (+" + (items.length - 50) + " more)" : "");
+      }
+      if (value === undefined) value = UNREAD;
+      if (value) out[key] = value;
     });
     return out;
   }
@@ -108,6 +309,7 @@
       }
       var raw = f.bytes.subarray(0, P.maxFileBytes);
       total += raw.length;
+      if (f.bytes.length > P.maxFileBytes) notes.push(show(f.path) + " (only its first 1 MB)");
       var text = decode(raw).replace(NOISE, "");
       var flat = text.replace(WS, " ");
       var pattern = CODE.has(suffix(f.path)) ? PHRASES_CODE : PHRASES;
@@ -117,57 +319,100 @@
         if (m[0].length === 0) { pattern.lastIndex++; continue; }
         if ("sq".indexOf(m[0].charAt(0).toLowerCase()) >= 0 &&
             NEGATED.test(flat.slice(Math.max(0, m.index - 12), m.index))) continue;
-        var phrase = m[0].split(WS_RUN).filter(Boolean).join(" ");
+        var phrase = show(m[0].split(WS_RUN).filter(Boolean).join(" "), 60);
         hits.push(show(f.path) + ":" + lineAt(text, m.index) + ' "' + phrase + '"');
       }
     }
     return { hits: hits, notes: notes };
   }
 
+  // _inspect_one(): SHA-256 of every file, framed (kind, path length, path, the file's own SHA-256);
+  // signals and domains from the text files only.
   async function inspect(files) {
-    var sorted = files.slice().sort(function (a, b) { return a.path < b.path ? -1 : a.path > b.path ? 1 : 0; });
-    var enc = new TextEncoder(), chunks = [], scripts = [], signals = [], seen = new Set(), domains = [], count = 0;
+    var sorted = files.slice().sort(function (a, b) {
+      var sa = a.path !== "SKILL.md", sb = b.path !== "SKILL.md";
+      return sa !== sb ? (sa ? 1 : -1) : byCodePoint(a.path, b.path);
+    });
+    var chunks = [], scripts = [], signals = [], seen = new Set(), domains = [], seenDomains = new Set(), notes = [], onlyHashed = [];
+    var count = 0, scanned = 0, scannedBytes = 0, hashed = 0, complete = true, scanFull = false;
+    // The plugin counts folders as entries too.
+    var folders = new Set();
+    sorted.forEach(function (f) {
+      var parts = f.path.split("/");
+      for (var i = 1; i < parts.length; i++) folders.add(parts.slice(0, i).join("/"));
+    });
+    var truncated = sorted.length + folders.size > P.maxEntries;
+    if (truncated) {
+      sorted = sorted.slice(0, P.maxEntries);
+      complete = false;
+    }
     for (var n = 0; n < sorted.length; n++) {
-      var f = sorted[n];
-      chunks.push(enc.encode("file\0" + f.path + "\0"));
+      var f = sorted[n], shown = show(f.path, 40);
+      hashed += f.bytes.length;
+      if (hashed > P.maxHashBytes) {
+        notes.push("files after the first " + count + ": over " + Math.floor(P.maxHashBytes / 1e6) + " MB, or out of time");
+        complete = false;
+        break;
+      }
       count++;
-      if (count > P.maxFiles) break;
+      var name = utf8(f.path);
+      chunks.push(utf8("file\0" + name.length + "\0"), name, utf8("\0"),
+                  new Uint8Array(await webcrypto.subtle.digest("SHA-256", f.bytes)));
+      if (SCRIPT.has(suffix(f.path)) || (f.bytes[0] === 35 && f.bytes[1] === 33)) scripts.push(shown);  // "#!"
+      if (!accepts(f.path)) { onlyHashed.push(shown); continue; }
       var raw = f.bytes.subarray(0, P.maxFileBytes);
-      chunks.push(raw);
+      scanned++;
+      scannedBytes += raw.length;
+      if (scanned > P.maxFiles || scannedBytes > P.maxTotalBytes) {
+        if (!scanFull) {
+          notes.unshift("text files after the first " + (scanned - 1) + ": hashed, not checked");
+          scanFull = true;
+          complete = false;
+        }
+        continue;
+      }
+      if (f.bytes.length > P.maxFileBytes) {
+        notes.push(shown + " (only its first 1 MB checked)");
+        complete = false;
+      }
       var text = decode(raw);
-      if (SCRIPT.has(suffix(f.path))) scripts.push(show(f.path, 40));
+      if (f.path === "SKILL.md") text = blankName(text);
       SIGNALS.forEach(function (s) {
         if (seen.has(s.label)) return;
         var m = s.re.exec(text);
         // Like Python's m.start(1) when the pattern has a group, which always ends the match.
         var at = m && m.length > 1 && m[1] != null ? m.index + m[0].length - m[1].length : m && m.index;
-        if (m) { seen.add(s.label); signals.push([s.label, show(f.path, 40) + ":" + lineAt(text, at)]); }
+        if (m) { seen.add(s.label); signals.push([s.label, shown + ":" + lineAt(text, at)]); }
       });
       DOMAIN.lastIndex = 0;
       var d;
       while ((d = DOMAIN.exec(text)) !== null) {
         var host = d[1].toLowerCase();
-        if (domains.indexOf(host) < 0) domains.push(host);
+        if (!seenDomains.has(host)) { seenDomains.add(host); domains.push(host); }
       }
+    }
+    if (truncated) notes.push("files after the first 10,000 entries");
+    if (onlyHashed.length) {
+      notes.push(onlyHashed.length + " file(s) not text, only hashed: " + onlyHashed.slice(0, 3).join(", ")
+                 + (onlyHashed.length > 3 ? " (+" + (onlyHashed.length - 3) + " more)" : ""));
     }
     var size = chunks.reduce(function (a, c) { return a + c.length; }, 0), all = new Uint8Array(size), at = 0;
     chunks.forEach(function (c) { all.set(c, at); at += c.length; });
-    var digest = new Uint8Array(await webcrypto.subtle.digest("SHA-256", all));
-    var sha = Array.prototype.map.call(digest, function (b) { return ("0" + b.toString(16)).slice(-2); }).join("");
-    return { sha: sha, files: count, scripts: scripts, signals: signals, domains: domains };
+    var sha = hex(await webcrypto.subtle.digest("SHA-256", all));
+    return { sha: sha, files: count, scripts: scripts, signals: signals, domains: domains, notes: notes, complete: complete };
   }
 
   async function analyze(input) {
-    var files = textFiles(input);
-    var info = await inspect(files);
-    var found = concealment(files);
-    var fm = frontmatter(files);
+    var info = await inspect(input);
+    var found = concealment(textFiles(input));
+    var fm = frontmatter(input);
     return {
       sha: info.sha, files: info.files, scripts: info.scripts, signals: info.signals, domains: info.domains,
-      hits: found.hits, notes: found.notes,
+      hits: found.hits, notes: found.notes, readNotes: info.notes, complete: info.complete,
       description: fm.description || null, allowedTools: fm["allowed-tools"] || null,
     };
   }
 
-  return { analyze: analyze, accepts: accepts, limits: { maxFileBytes: P.maxFileBytes, maxFiles: P.maxFiles } };
+  return { analyze: analyze, accepts: accepts,
+           limits: { maxFileBytes: P.maxFileBytes, maxFiles: P.maxFiles, maxEntries: P.maxEntries, maxHashBytes: P.maxHashBytes } };
 });

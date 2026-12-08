@@ -1,0 +1,74 @@
+# Changelog
+
+What changed in each release of claude-skill-guard. Each release on GitHub also lists the SHA-256 of the scripts.
+
+## 1.7.0 (2026-12-07)
+
+- **New signal: runs downloaded or decoded code.** `eval "$(curl …)"`, `… | base64 -d | sh`, `exec(base64.b64decode(…))`, `eval(atob(…))`, PowerShell `-EncodedCommand` and `iex (… FromBase64String …)` are listed under "Can" with the file and the line.
+- An `eval` with nothing fetched or decoded is not flagged, so `eval "$(ssh-agent -s)"` and `eval "$(brew shellenv)"` stay quiet.
+- More forms of "pipes a download into a shell": `source <(curl …)`, `| sudo -u root bash`, `| env bash`, `| fish`, `sh <<< "$(curl …)"` and others.
+- **Fix: the SHA-256 covers every file in full.** Images, binaries, `node_modules`, bytes past 1 MB and where symlinks point were left out, so they could change without a new prompt. A file a symlink points to outside the skill is now read too.
+- **Fix: approvals keep the full SHA-256.** Only 12 characters were kept, which a skill author could match with a second version. Skills you allowed before are asked about once more.
+- **Fix: only the version you saw is recorded.** A skill that changed between the prompt and its use, or that was never asked about, was recorded as allowed.
+- **Fix: a check that fails no longer lets a skill through.** The hooks set `onFailure: "block"`, stop reading after 4.5 seconds and still ask, and a state file that cannot be written no longer drops the prompt.
+- **Fix: the right skill is reviewed.** The plugin version comes from `installed_plugins.json`, and names with spaces or accents, frontmatter names, nested skills and `.claude/commands` are found.
+- A load command whose skill is not found is blocked. A plugin skill whose files are not found is asked about.
+- A plugin skill or command is reviewed with its whole plugin, `plugin.json` included, so its manifest cannot point the name at a file the prompt did not show.
+- **Fix: the prompt describes the file Claude Code loads.** Plugin commands and skills are found the way Claude Code finds them: from `plugin.json`, the marketplace entry, `commands/` and `skills/`, with Claude Code's own names and order. Every other file that answers to the name is shown with what it says and allows.
+- A description or allowed tools set in `plugin.json` or the marketplace entry are shown, and say where they come from.
+- **Fix: the frontmatter is read as YAML reads it.** Quotes, escapes, comments, lists and `>` or `|` blocks are read, on the hook and on the site. A value written in a form the guard cannot be sure of is shown as unknown instead of not set.
+- A value with a comment after it is shown whole, since Claude Code keeps the comment when it parses the frontmatter a second time.
+- A long description or tool list says how much the prompt left out, and empty list items are left out.
+- A text file over 1 MB is listed under "Not read", and that version is asked about each time.
+- The concealment check says when it could not walk the whole skill.
+- Commands in folders (`.claude/commands/deploy/SKILL.md`) are found.
+- Allowing several skills of one name in a single prompt lets each of them run its load commands.
+- A file that starts with `#!` is listed as a script.
+- When the frontmatter name is not written plainly, the skill is added to the prompt of any name it could have.
+- A symlink loop no longer stops the review.
+- `.DS_Store` files are hashed like any other file, so opening a skill folder in Finder can ask again.
+- Commands in `.claude/commands` are reviewed like skills, so their load commands wait for your answer too.
+- `` ```! `` blocks, `allowed-tools` as a YAML list, a quoted `hooks:` key and a file that starts with a BOM are read correctly. "network" no longer fires on the skill's own name.
+- Runs on Python 3.9, the `python3` that ships with macOS.
+
+## 1.6.1 (2026-12-07)
+
+- **Fix: more script types are read.** `.mjs`, `.cjs`, `.zsh`, `.fish`, `.rb`, `.pl`, `.php`, `.lua`, `.ps1`, `.psm1`, `.bat` and `.cmd` were skipped, so they were never listed, hashed or scanned.
+- A skill you allowed that ships one of these files gets a new SHA-256, so Claude Code asks about it once more.
+
+## 1.6.0 (2026-12-07)
+
+- **New signal: pipes a download into a shell.** `curl … | sh`, `wget … | sudo bash`, `sh -c "$(curl …)"`, `bash <(curl …)` and `iwr … | iex`.
+- A pipe into `python3` or `node` counts only when it runs stdin, so `curl … | python3 -m json.tool` is not flagged.
+
+## 1.5.0 (2026-12-04)
+
+- **New signal: runs its own hooks.** A `hooks:` key in the frontmatter is listed under "Can", with its line.
+
+## 1.4.0 (2026-12-03)
+
+- **What changed.** When a skill you allowed changes, the prompt starts with what the new version adds or drops.
+- **New signals.** Sends data to a webhook, hides content (invisible or bidi characters, long base64), contains a credential-looking value.
+- **Commands at load.** A skill's `` !`cmd` `` runs only for a version you allowed (`PreSkillShellCommand`, Claude Code 2.1.332 or newer).
+
+## 1.3.1 (2026-12-03)
+
+- The site can check a skill in your browser: paste a `SKILL.md` or pick a folder. Nothing is uploaded.
+- The browser scanner uses patterns generated from the Python scripts, and a parity test keeps both in step. The hooks are unchanged.
+
+## 1.3.0 (2026-12-03)
+
+- **Ask before a skill loads.** `review_skill_before_use.py` runs on `PreToolUse` and adds a summary to the permission prompt: source, description, scripts, domains, risky actions and hidden instructions.
+- Say yes and that version's SHA-256 is recorded. A changed skill asks again, and trusted paths skip the prompt.
+
+## 1.2.0 (2026-11-12)
+
+- Install it as a Claude Code plugin from the `fredfrazao` marketplace. The script is unchanged.
+
+## 1.1.0 (2026-11-11)
+
+- Skills you start yourself (`/skill`, `/plugin:skill`) are checked too, through `UserPromptExpansion`.
+
+## 1.0.0 (2026-11-11)
+
+- First release: a `PostToolUse` hook on `Skill` that warns when a skill tells Claude to hide something from you.
