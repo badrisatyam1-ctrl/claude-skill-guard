@@ -1210,11 +1210,31 @@ def typed_command(payload: dict) -> None:
 READ_TOOLS = {"Read": "file_path", "Grep": "path"}
 
 
-def _real(path: pathlib.Path) -> pathlib.Path | None:
+def _id(path: pathlib.Path):
+    """The folder or file a path names, as (device, inode): the same on a case-insensitive disk whatever the
+    case or Unicode form of the name, and through symlinks."""
     try:
-        return path.resolve()
-    except (OSError, ValueError, RuntimeError):
+        st = os.stat(path)
+        return st.st_dev, st.st_ino
+    except (OSError, ValueError):
         return None
+
+
+def _ancestors(path: pathlib.Path) -> dict:
+    """(device, inode) -> folder, for the path and every folder above it, both as written and resolved, so a
+    symlinked file inside a skill and a skill folder that is a symlink both count."""
+    out: dict = {}
+    forms = [pathlib.Path(os.path.normpath(str(path)))]
+    try:
+        forms.append(path.resolve())
+    except (OSError, ValueError, RuntimeError):
+        pass
+    for form in forms:
+        for a in [form, *list(form.parents)[:80]]:
+            key = _id(a)
+            if key is not None:
+                out.setdefault(key, a)
+    return out
 
 
 def _children(base: pathlib.Path) -> list[pathlib.Path]:
@@ -1224,12 +1244,20 @@ def _children(base: pathlib.Path) -> list[pathlib.Path]:
         return []
 
 
-def _owner(path: pathlib.Path) -> pathlib.Path | None:
-    """The skill folder, command file or plugin that `path` belongs to, among the places Claude Code loads
-    skills from; None when it is in none of them. A skill folder may be a symlink to somewhere else."""
-    real = _real(path)
-    if real is None:
+def _owner(path: pathlib.Path, workdir: pathlib.Path):
+    """The skill folder, command file or folder, or plugin that `path` is in or is, among the places Claude Code
+    loads skills from; "above" when it is a folder above them that Grep would search; None otherwise.
+    A place that holds the working folder or the home folder is never a skill: a project could otherwise make
+    every read ask by linking a skill folder to "/"."""
+    ids = _ancestors(path)
+    if not ids:
         return None
+    home = {*_ancestors(workdir), *_ancestors(pathlib.Path.home())}
+
+    def holds(place: pathlib.Path):
+        key = _id(place)
+        return ids.get(key) if key is not None and key not in home else None
+
     projects = _project_dirs()
     skill_bases = [CLAUDE / "skills", *(p / ".claude" / "skills" for p in projects),
                    *_children(CLAUDE / "skills" / "synced")]
@@ -1237,51 +1265,69 @@ def _owner(path: pathlib.Path) -> pathlib.Path | None:
         for child in _children(base):
             if base == CLAUDE / "skills" and child.name == "synced":
                 continue
-            where = _real(child)
-            if where is not None and child.is_dir() and _under(real, where):
+            if child.is_dir() and holds(child) is not None:
                 return child
-    for base in [CLAUDE / "commands", *(p / ".claude" / "commands" for p in projects)]:
-        for root in [base, *_children(base)]:
-            where = _real(root)
-            if where is None or not _under(real, where) or (root != base and not root.is_dir()):
+    command_bases = [CLAUDE / "commands", *(p / ".claude" / "commands" for p in projects)]
+    for base in command_bases:
+        for root in [base, *(c for c in _children(base) if c.is_symlink())]:
+            anchor = holds(root)
+            if anchor is None:
                 continue
-            # the command folder with a SKILL.md that holds the file, or the .md file itself
-            here = real if real.is_dir() else real.parent
-            while _under(here, where):
+            here = path if path.is_dir() else path.parent  # the command folder with a SKILL.md that holds it
+            while True:
                 if _skill_md(here) is not None:
                     return here
-                if here == where:
+                if _id(here) == _id(anchor) or here == here.parent:
                     break
                 here = here.parent
-            return real if real.is_file() and real.suffix.lower() == ".md" else None
+            return path if path.is_dir() or path.suffix.lower() == ".md" else None
     for root in sorted(plugin_roots()):
-        where = _real(root)
-        if where is not None and _under(real, where):
+        if holds(root) is not None:
             return root
+    # a folder above them: ~/.claude, ~/.claude/plugins, a project's .claude
+    here = _id(path)
+    if here is not None and here not in home and path.is_dir():
+        places = [*skill_bases, *command_bases, CLAUDE / "plugins" / "cache"]
+        if any(here in _ancestors(b) for b in places if _id(b) is not None):
+            return "above"
     return None
 
 
 def read_tool(payload: dict, tool: str) -> None:
     """PreToolUse on Read or Grep: a file of a skill you have not allowed puts its text in front of Claude
-    without the review. Asks first, unless that version is allowed or under a trusted path."""
-    raw = (payload.get("tool_input") or {}).get(READ_TOOLS[tool])
+    without the review. Asks first, unless that version is allowed or under a trusted path. When the check cannot
+    tell whether the path is a skill's, the read goes ahead: blocking every read would stop Claude working."""
+    tool_input = payload.get("tool_input")
+    raw = tool_input.get(READ_TOOLS[tool]) if isinstance(tool_input, dict) else None
     if not isinstance(raw, str) or not raw.strip():
         return  # Grep without a path searches the working folder: not looked at (see Limits)
-    path = pathlib.Path(os.path.expanduser(raw.strip()))
-    if not path.is_absolute():
-        path = pathlib.Path(str(payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())) / path
-    target = _owner(path)
-    if target is None or _trusted(target):
+    workdir = pathlib.Path(str(payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()))
+    try:
+        path = pathlib.Path(os.path.expanduser(raw.strip()))
+        if not path.is_absolute():
+            path = workdir / path
+        target = _owner(path, workdir)
+    except Exception:
+        return
+    if target is None:
+        return
+    verb = "Reading" if tool == "Read" else "Searching"
+    if target == "above":
+        _ask(f"skill-guard: '{_show(str(path), 120)}' holds skill folders, and skills you have not allowed may be "
+             f"among them. {verb} it puts their text in front of Claude without the review. Allow only if you "
+             "trust them.")
+        return
+    if _trusted(target):
         return
     info = inspect(target)
     state = _load(STATE)
     if info["complete"] and any(isinstance(v, dict) and (v.get("sha") == info["sha"] or info["sha"] in (
             v.get("parts") if isinstance(v.get("parts"), list) else [])) for k, v in state.items() if k != PENDING):
         return
-    verb = "Reading" if tool == "Read" else "Searching"
     _ask(f"skill-guard: '{_show(str(path), 120)}' is part of {_source(target)}, which you have not allowed "
          f"(sha256 {info['sha'][:12]}). {verb} it puts its text in front of Claude without the review. "
-         "Allow only if you trust it; to see what the skill does first, ask Claude to use it.")
+         "Allow only if you trust it; each read asks again. To see what the skill does and allow it, "
+         "ask Claude to use it.")
 
 
 def main(payload: dict) -> None:
@@ -1369,6 +1415,6 @@ if __name__ == "__main__":
         elif _event == "PreToolUse" and _tool == "Skill":
             _ask(f"skill-guard could not check this skill ({type(exc).__name__}). Allow it only if you trust it.")
         elif _event == "PreToolUse" and _tool in READ_TOOLS:
-            _ask(f"skill-guard could not check whether this is a skill's file ({type(exc).__name__}). "
-                 "Allow it only if you trust what it reads.")
+            _ask(f"skill-guard could not check this skill's file ({type(exc).__name__}). "
+                 "Allow it only if you trust that skill.")
     sys.exit(0)

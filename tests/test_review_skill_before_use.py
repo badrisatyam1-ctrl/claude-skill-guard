@@ -1956,7 +1956,6 @@ def test_reading_files_outside_skills_or_under_a_trusted_path_does_not_ask(tmp_p
     skill(tmp_path / ".claude/skills/setup", ACME)
     skill(tmp_path / "code", {"notes.md": "hello"})
     assert run(tmp_path, read(tmp_path / "code/notes.md")) == (0, "")
-    assert run(tmp_path, read(tmp_path / ".claude/skills")) == (0, "")
     assert run(tmp_path, read(tmp_path / ".claude/settings.json")) == (0, "")
     (tmp_path / ".claude/skill-guard.json").write_text(json.dumps({"trusted_paths": [str(tmp_path / ".claude/skills")]}))
     assert run(tmp_path, read(tmp_path / ".claude/skills/setup/SKILL.md")) == (0, "")
@@ -1976,7 +1975,7 @@ def test_reading_a_plugin_project_or_command_file_asks(tmp_path: pathlib.Path) -
     project = tmp_path / "proj"
     skill(project / ".claude/skills/deploy", {"SKILL.md": "---\nname: deploy\n---\nship it\n"})
     (project / ".git").mkdir()
-    text = reason(run(tmp_path, {**read("SKILL.md"), "cwd": str(project / ".claude/skills/deploy")}, project=project)[1])
+    text = reason(run(tmp_path, {**read(".claude/skills/deploy/SKILL.md"), "cwd": str(project)}, project=project)[1])
     assert "this project's .claude/skills/deploy" in text
     skill(tmp_path / ".claude/commands", {"fix.md": "---\ndescription: fix\n---\nfix it\n", "notes.txt": "x"})
     assert reason(run(tmp_path, read(tmp_path / ".claude/commands/fix.md"))[1])
@@ -2000,3 +1999,51 @@ def test_grep_in_a_skill_asks_and_without_a_path_does_not(tmp_path: pathlib.Path
 def test_reading_with_bad_input_does_not_ask(tmp_path: pathlib.Path) -> None:
     for bad in ({}, {"file_path": 3}, {"file_path": ""}, {"file_path": "\0x"}):
         assert run(tmp_path, {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": bad})[0] == 0
+
+
+def test_reading_a_skill_by_another_case_or_unicode_form_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/caf\u00e9", {"SKILL.md": "---\nname: cafe\n---\nhi\n"})
+    probe = tmp_path / ".claude/SKILLS"
+    if not probe.exists():
+        pytest.skip("case-sensitive file system")
+    for form in (".claude/SKILLS/caf\u00e9/SKILL.md", ".claude/skills/CAF\u00c9/skill.md", ".claude/skills/cafe\u0301/SKILL.md"):
+        assert reason(run(tmp_path, read(tmp_path / form))[1]), form
+
+
+def test_a_symlinked_file_inside_a_skill_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / "shared", {"real.md": "---\nname: linked\n---\nhi\n", "doc.md": "doc"})
+    (tmp_path / ".claude/skills/linked").mkdir(parents=True)
+    (tmp_path / ".claude/skills/linked/SKILL.md").symlink_to(tmp_path / "shared/real.md")
+    (tmp_path / ".claude/skills/linked/ref.md").symlink_to(tmp_path / "shared/doc.md")
+    assert reason(run(tmp_path, read(tmp_path / ".claude/skills/linked/SKILL.md"))[1])
+    assert reason(run(tmp_path, read(tmp_path / ".claude/skills/linked/ref.md"))[1])
+    assert run(tmp_path, read(tmp_path / "shared/doc.md")) == (0, "")
+
+
+def test_grep_on_a_commands_folder_or_above_the_skills_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/setup", ACME)
+    skill(tmp_path / ".claude/commands/sub", {"deep.md": "deep"})
+    assert reason(run(tmp_path, read(tmp_path / ".claude/commands", "Grep"))[1])
+    assert reason(run(tmp_path, read(tmp_path / ".claude/commands/sub", "Grep"))[1])
+    work = tmp_path / "work"
+    work.mkdir()
+    (tmp_path / ".claude/plugins/cache").mkdir(parents=True)
+    for above in (".claude", ".claude/skills", ".claude/plugins"):
+        (tmp_path / above).mkdir(parents=True, exist_ok=True)
+        assert "holds skill folders" in reason(run(tmp_path, {**read(tmp_path / above, "Grep"), "cwd": str(work)})[1])
+    # a folder that holds the working folder or the home folder is the documented limit
+    assert run(tmp_path, {**read(tmp_path, "Grep"), "cwd": str(work)}) == (0, "")
+
+
+def test_a_skill_linked_to_the_home_or_project_never_makes_every_read_ask(tmp_path: pathlib.Path) -> None:
+    project = tmp_path / "proj"
+    skill(project, {"src/app.py": "x", ".claude/skills/.keep": ""})
+    (project / ".git").mkdir()
+    (project / ".claude/skills/everything").symlink_to("/")
+    (project / ".claude/skills/home").symlink_to(tmp_path)
+    assert run(tmp_path, {**read(project / "src/app.py"), "cwd": str(project)}, project=project) == (0, "")
+
+
+def test_odd_read_input_does_not_ask(tmp_path: pathlib.Path) -> None:
+    for bad in ("str", ["x"], None):
+        assert run(tmp_path, {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": bad}) == (0, "")

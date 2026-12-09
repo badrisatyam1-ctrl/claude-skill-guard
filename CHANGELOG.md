@@ -5,7 +5,7 @@ What changed in each release of claude-skill-guard. Each release on GitHub also 
 ## 1.9.0 (2026-12-11)
 
 - **New: Claude reading a skill's files asks first.** Before `Read` or `Grep` on a file of a skill you have not allowed, you are asked, because its text would reach Claude without the review.
-- It covers your skills and commands, the project's, synced skills and installed plugins, also through a symlinked skill folder. An allowed version or a trusted path is read without asking.
+- It covers your skills and commands, the project's, synced skills and installed plugins, whatever the letter case or symlinks in the path. A `Grep` on a folder that holds skills asks too. An allowed version or a trusted path is read without asking.
 - The plugin adds a hook on `PreToolUse` for `Read|Grep`. If you installed by hand, add the new entry from the README.
 
 ## 1.8.0 (2026-12-09)

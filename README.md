@@ -95,8 +95,9 @@ A skill you start with `/skill` or `/plugin:skill` never reaches the Skill tool,
 
 Claude can open a skill's files with `Read` or `Grep` instead of loading it, and their text reaches it without the review. So the same script also runs before `Read` and `Grep`, and asks first when the file belongs to a skill you have not allowed.
 
-- It covers the places Claude Code loads skills from: your skills and commands, the project's, synced skills and installed plugins. A skill folder that is a symlink is followed.
-- A version you allowed, or a skill under `trusted_paths`, is read without asking. Allowing a read records nothing.
+- It covers the places Claude Code loads skills from: your skills and commands, the project's, synced skills and installed plugins. Paths are matched by the folder itself, so another letter case or a symlink does not get around it.
+- A `Grep` on a folder that holds skills, such as `~/.claude` or a commands folder, asks too.
+- A version you allowed, or a skill under `trusted_paths`, is read without asking. Allowing a read records nothing, so each read asks again.
 - The prompt is short: it names the skill and its SHA-256. To see the full summary first, ask Claude to use the skill.
 
 ## Block commands at load
@@ -239,7 +240,7 @@ To update, remove the marketplace (`/plugin marketplace remove fredfrazao`) and 
 
    - Without the `UserPromptExpansion` entries, skills you start yourself with `/` are neither reviewed nor checked for concealment phrases.
    - Without the `PreToolUse` entry you only get the warnings, never the prompt.
-   - Without the `Read|Grep` entry, Claude can read a skill's files before you allow it. It has no `onFailure`, so a check that breaks never stops Claude reading other files.
+   - Without the `Read|Grep` entry, Claude can read a skill's files before you allow it. It has no `onFailure`: if the check cannot tell whether a file is a skill's, the read goes ahead.
    - Without `review_skill_before_use.py` in `PostToolUse`, it asks every time.
    - Without the `PreSkillShellCommand` entry, commands a skill runs while loading are not checked. It needs Claude Code 2.1.332 or newer; older versions ignore it.
    - Without `"onFailure": "block"`, a check that crashes or times out lets the skill or its command through. It needs Claude Code 2.1.295 or newer.
