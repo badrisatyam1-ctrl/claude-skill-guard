@@ -111,6 +111,16 @@
     return files.filter(function (f) { return accepts(f.path); });
   }
 
+  // The Python hooks prefer the canonical spelling, then choose a case variant by code point.
+  function rootSkillFile(files) {
+    var matches = files.filter(function (f) { return f.path.indexOf("/") < 0 && f.path.toLowerCase() === "skill.md"; });
+    matches.sort(function (a, b) {
+      var ac = a.path === "SKILL.md", bc = b.path === "SKILL.md";
+      return ac !== bc ? (ac ? -1 : 1) : byCodePoint(a.path, b.path);
+    });
+    return matches[0] || null;
+  }
+
   // _files() order: depth-first with a stack; each folder's entries sorted, files yielded as they come.
   function walkOrder(files) {
     // Object.create(null): a file or folder named "constructor" or "__proto__" is just a name here.
@@ -121,12 +131,14 @@
       for (var i = 0; i < parts.length - 1; i++) node2 = node2.dirs[parts[i]] = node2.dirs[parts[i]] || node();
       node2.files[parts[parts.length - 1]] = f;
     });
+    var rootSkill = rootSkillFile(files);
     var out = [], stack = [tree];
     while (stack.length) {
       var cur = stack.pop();
       var names = Object.keys(cur.dirs).concat(Object.keys(cur.files)).sort(byCodePoint);
-      if (cur === tree && cur.files["SKILL.md"] && !cur.dirs["SKILL.md"]) {  // the skill's own SKILL.md first
-        names = ["SKILL.md"].concat(names.filter(function (n) { return n !== "SKILL.md"; }));
+      var rootSkillName = rootSkill && rootSkill.path;
+      if (cur === tree && rootSkillName && cur.files[rootSkillName] && !cur.dirs[rootSkillName]) {
+        names = [rootSkillName].concat(names.filter(function (n) { return n !== rootSkillName; }));
       }
       names.forEach(function (name) {
         if (cur.dirs[name]) stack.push(cur.dirs[name]);
@@ -281,7 +293,7 @@
     return out;
   }
   function frontmatter(files) {
-    var md = files.find(function (f) { return f.path === "SKILL.md"; });
+    var md = rootSkillFile(files);
     if (!md) return {};
     var fields = fmFields(decodeKept(md.bytes.subarray(0, 65536)));
     var out = {};
@@ -334,8 +346,9 @@
   // _inspect_one(): SHA-256 of every file, framed (kind, path length, path, the file's own SHA-256);
   // signals and domains from the text files only.
   async function inspect(files) {
+    var rootSkill = rootSkillFile(files);
     var sorted = files.slice().sort(function (a, b) {
-      var sa = a.path !== "SKILL.md", sb = b.path !== "SKILL.md";
+      var sa = a !== rootSkill, sb = b !== rootSkill;
       return sa !== sb ? (sa ? 1 : -1) : byCodePoint(a.path, b.path);
     });
     var chunks = [], scripts = [], signals = [], seen = new Set(), domains = [], seenDomains = new Set(), notes = [], onlyHashed = [];
@@ -381,7 +394,7 @@
         complete = false;
       }
       var text = codePoints(decode(raw));
-      if (f.path === "SKILL.md") text = blankName(text);
+      if (f === rootSkill) text = blankName(text);
       SIGNALS.forEach(function (s) {
         if (seen.has(s.label)) return;
         var m = s.re.exec(text);
