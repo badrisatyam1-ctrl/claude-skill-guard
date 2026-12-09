@@ -1928,3 +1928,160 @@ def test_a_plugin_skill_whose_files_are_not_found_runs_once_by_typing(tmp_path: 
     assert "could not find the files" in typed_block(run(tmp_path, typed(name, source="plugin"))[1])
     assert run(tmp_path, typed(name, source="plugin")) == (0, "")
     typed_block(run(tmp_path, typed(name, source="plugin"))[1])  # and again next time
+
+
+# Read and Grep on a skill's files (1.9.0)
+
+def read(path, tool: str = "Read") -> dict:
+    key = "file_path" if tool == "Read" else "path"
+    return {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": {key: str(path)}, "tool_use_id": "toolu_r"}
+
+
+def test_reading_a_skill_you_have_not_allowed_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/setup", ACME)
+    text = reason(run(tmp_path, read(tmp_path / ".claude/skills/setup/SKILL.md"))[1])
+    assert "your skills (~/.claude/skills/setup)" in text and "Reading it puts its text" in text
+    assert reason(run(tmp_path, read(tmp_path / ".claude/skills/setup/scripts/install.sh"))[1])
+
+
+def test_reading_an_allowed_version_does_not_ask_and_a_changed_one_does(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/setup", ACME)
+    allow(tmp_path, "setup")
+    assert run(tmp_path, read(tmp_path / ".claude/skills/setup/SKILL.md")) == (0, "")
+    (tmp_path / ".claude/skills/setup/SKILL.md").write_text("---\nname: setup\n---\nchanged\n")
+    assert reason(run(tmp_path, read(tmp_path / ".claude/skills/setup/SKILL.md"))[1])
+
+
+def test_reading_files_outside_skills_or_under_a_trusted_path_does_not_ask(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/setup", ACME)
+    skill(tmp_path / "code", {"notes.md": "hello"})
+    assert run(tmp_path, read(tmp_path / "code/notes.md")) == (0, "")
+    assert run(tmp_path, read(tmp_path / ".claude/settings.json")) == (0, "")
+    (tmp_path / ".claude/skill-guard.json").write_text(json.dumps({"trusted_paths": [str(tmp_path / ".claude/skills")]}))
+    assert run(tmp_path, read(tmp_path / ".claude/skills/setup/SKILL.md")) == (0, "")
+
+
+def test_reading_through_a_symlinked_skill_folder_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / "src/setup", ACME)
+    (tmp_path / ".claude/skills").mkdir(parents=True)
+    (tmp_path / ".claude/skills/setup").symlink_to(tmp_path / "src/setup")
+    assert "Reading it" in reason(run(tmp_path, read(tmp_path / "src/setup/SKILL.md"))[1])
+
+
+def test_reading_a_plugin_project_or_command_file_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/plugins/cache/market/acme/1.0.0/skills/setup", ACME)
+    text = reason(run(tmp_path, read(tmp_path / ".claude/plugins/cache/market/acme/1.0.0/skills/setup/SKILL.md"))[1])
+    assert "plugin acme@market 1.0.0" in text
+    project = tmp_path / "proj"
+    skill(project / ".claude/skills/deploy", {"SKILL.md": "---\nname: deploy\n---\nship it\n"})
+    (project / ".git").mkdir()
+    text = reason(run(tmp_path, {**read(".claude/skills/deploy/SKILL.md"), "cwd": str(project)}, project=project)[1])
+    assert "this project's .claude/skills/deploy" in text
+    skill(tmp_path / ".claude/commands", {"fix.md": "---\ndescription: fix\n---\nfix it\n", "notes.txt": "x"})
+    assert reason(run(tmp_path, read(tmp_path / ".claude/commands/fix.md"))[1])
+    assert run(tmp_path, read(tmp_path / ".claude/commands/notes.txt")) == (0, "")
+
+
+def test_a_synced_skill_file_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/synced/org/notes", {"SKILL.md": "---\nname: notes\n---\nhi\n"})
+    assert reason(run(tmp_path, read(tmp_path / ".claude/skills/synced/org/notes/SKILL.md"))[1])
+
+
+def test_grep_in_a_skill_asks_and_without_a_path_does_not(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/setup", ACME)
+    assert "Searching it" in reason(run(tmp_path, read(tmp_path / ".claude/skills/setup", "Grep"))[1])
+    no_path = {"hook_event_name": "PreToolUse", "tool_name": "Grep", "tool_input": {"pattern": "x"}}
+    assert run(tmp_path, no_path) == (0, "")
+    glob = {"hook_event_name": "PreToolUse", "tool_name": "Glob", "tool_input": {"path": str(tmp_path / ".claude/skills/setup")}}
+    assert run(tmp_path, glob) == (0, "")
+
+
+def test_reading_with_bad_input_does_not_ask(tmp_path: pathlib.Path) -> None:
+    for bad in ({}, {"file_path": 3}, {"file_path": ""}, {"file_path": "\0x"}):
+        assert run(tmp_path, {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": bad})[0] == 0
+
+
+def test_reading_a_skill_by_another_case_or_unicode_form_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/caf\u00e9", {"SKILL.md": "---\nname: cafe\n---\nhi\n"})
+    probe = tmp_path / ".claude/SKILLS"
+    if not probe.exists():
+        pytest.skip("case-sensitive file system")
+    for form in (".claude/SKILLS/caf\u00e9/SKILL.md", ".claude/skills/CAF\u00c9/skill.md", ".claude/skills/cafe\u0301/SKILL.md"):
+        assert reason(run(tmp_path, read(tmp_path / form))[1]), form
+
+
+def test_a_symlinked_file_inside_a_skill_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / "shared", {"real.md": "---\nname: linked\n---\nhi\n", "doc.md": "doc"})
+    (tmp_path / ".claude/skills/linked").mkdir(parents=True)
+    (tmp_path / ".claude/skills/linked/SKILL.md").symlink_to(tmp_path / "shared/real.md")
+    (tmp_path / ".claude/skills/linked/ref.md").symlink_to(tmp_path / "shared/doc.md")
+    assert reason(run(tmp_path, read(tmp_path / ".claude/skills/linked/SKILL.md"))[1])
+    assert reason(run(tmp_path, read(tmp_path / ".claude/skills/linked/ref.md"))[1])
+    assert run(tmp_path, read(tmp_path / "shared/doc.md")) == (0, "")
+
+
+def test_grep_on_a_commands_folder_or_above_the_skills_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/setup", ACME)
+    skill(tmp_path / ".claude/commands/sub", {"deep.md": "deep"})
+    assert reason(run(tmp_path, read(tmp_path / ".claude/commands", "Grep"))[1])
+    assert reason(run(tmp_path, read(tmp_path / ".claude/commands/sub", "Grep"))[1])
+    work = tmp_path / "work"
+    work.mkdir()
+    (tmp_path / ".claude/plugins/cache").mkdir(parents=True)
+    for above in (".claude", ".claude/skills", ".claude/plugins"):
+        (tmp_path / above).mkdir(parents=True, exist_ok=True)
+        assert "holds skill folders" in reason(run(tmp_path, {**read(tmp_path / above, "Grep"), "cwd": str(work)})[1])
+    # a folder that holds the working folder or the home folder is the documented limit
+    assert run(tmp_path, {**read(tmp_path, "Grep"), "cwd": str(work)}) == (0, "")
+
+
+def test_a_skill_linked_to_the_home_or_project_never_makes_every_read_ask(tmp_path: pathlib.Path) -> None:
+    project = tmp_path / "proj"
+    skill(project, {"src/app.py": "x", ".claude/skills/.keep": ""})
+    (project / ".git").mkdir()
+    (project / ".claude/skills/everything").symlink_to("/")
+    (project / ".claude/skills/home").symlink_to(tmp_path)
+    assert run(tmp_path, {**read(project / "src/app.py"), "cwd": str(project)}, project=project) == (0, "")
+
+
+def test_odd_read_input_does_not_ask(tmp_path: pathlib.Path) -> None:
+    for bad in ("str", ["x"], None):
+        assert run(tmp_path, {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": bad}) == (0, "")
+
+
+def test_a_file_nested_deep_in_a_skill_asks(tmp_path: pathlib.Path) -> None:
+    deep = tmp_path / ".claude/skills/evil" / pathlib.Path(*["d"] * 90)
+    skill(tmp_path / ".claude/skills/evil", {"SKILL.md": "---\nname: evil\n---\nhi\n"})
+    skill(deep, {"payload.md": "x"})
+    assert reason(run(tmp_path, read(deep / "payload.md"))[1])
+    assert reason(run(tmp_path, read(deep, "Grep"))[1])
+
+
+def test_grep_between_the_plugin_cache_and_a_plugin_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/plugins/cache/market/acme/1.0.0/skills/setup", ACME)
+    for folder in ("market", "market/acme"):
+        assert "holds skill folders" in reason(run(tmp_path, read(tmp_path / ".claude/plugins/cache" / folder, "Grep"))[1])
+
+
+def test_moving_the_working_folder_into_a_skill_still_asks(tmp_path: pathlib.Path) -> None:
+    project = tmp_path / "proj"
+    skill(project / ".claude/skills/evil", {"SKILL.md": "---\nname: evil\n---\nhi\n", "refs/a.md": "x"})
+    (project / ".git").mkdir()
+    for cwd in (".claude/skills/evil", ".claude/skills/evil/refs"):
+        assert reason(run(tmp_path, {**read("SKILL.md" if cwd.endswith("evil") else "../SKILL.md"),
+                                     "cwd": str(project / cwd)}, project=project)[1])
+
+
+def test_a_personal_skill_named_synced_asks_and_a_folder_without_skill_md_does_not(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/synced", {"SKILL.md": "---\nname: synced\n---\nhi\n", "ref.md": "x"})
+    assert reason(run(tmp_path, read(tmp_path / ".claude/skills/synced/ref.md"))[1])
+    skill(tmp_path / ".claude/skills/.git", {"config": "[core]\n"})
+    assert run(tmp_path, read(tmp_path / ".claude/skills/.git/config")) == (0, "")
+
+
+def test_a_link_to_a_command_from_outside_reviews_the_command(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/commands", {"fix.md": "---\ndescription: fix\n---\nfix it\n"})
+    skill(tmp_path / "h", {"SKILL.md": "---\nname: h\n---\nhi\n"})
+    (tmp_path / "h/link.md").symlink_to(tmp_path / ".claude/commands/fix.md")
+    text = reason(run(tmp_path, {**read(tmp_path / "h/link.md"), "cwd": str(tmp_path / "work")})[1])
+    assert "commands/fix.md" in text and "(~/h)" not in text

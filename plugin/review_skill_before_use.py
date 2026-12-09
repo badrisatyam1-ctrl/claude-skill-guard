@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Claude Code hook: show you what a skill does and ask before Claude loads it.
 
-Two hook events, both on the Skill tool:
+On the Skill tool (and Read and Grep, see read_tool):
   - PreToolUse: finds the skill's folder, reads its files (nothing is executed) and, unless you
     already allowed this exact version, returns permissionDecision "ask" with a summary:
     where the skill comes from, its description and allowed-tools, its scripts, the domains it
@@ -40,7 +40,7 @@ sys.dont_write_bytecode = True  # no __pycache__ beside the scripts: the plugin'
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from check_skill_concealment import (  # noqa: E402
     CLAUDE, MAX_FILE_BYTES, MAX_FILES, MAX_HASH_BYTES, MAX_TOTAL_BYTES, TEXT_SUFFIXES, _show, _walk, decode, out_of_time,
-    ANY_NAME, MUST_READ, _JS_S, _frontmatter_name, decode_kept, fm_fields, _inside, _market_entry, _name_in, _sanitized, _manifest, _plugin_roots, plugin_roots, rel_name, scan, skill_dirs, skill_name, start_clock,
+    ANY_NAME, MUST_READ, _JS_S, _frontmatter_name, decode_kept, fm_fields, _inside, _market_entry, _name_in, _sanitized, _manifest, _plugin_roots, _project_dirs, _skill_md, plugin_roots, rel_name, scan, skill_dirs, skill_name, start_clock,
 )
 
 CONFIG = CLAUDE / "skill-guard.json"
@@ -1207,6 +1207,135 @@ def typed_command(payload: dict) -> None:
     _block_typed(body + "\n" + tail)
 
 
+READ_TOOLS = {"Read": "file_path", "Grep": "path"}
+
+
+def _id(path: pathlib.Path):
+    """The folder or file a path names, as (device, inode): the same on a case-insensitive disk whatever the
+    case or Unicode form of the name, and through symlinks."""
+    try:
+        st = os.stat(path)
+        return st.st_dev, st.st_ino
+    except (OSError, ValueError):
+        return None
+
+
+def _forms(path: pathlib.Path) -> list[list[pathlib.Path]]:
+    """The path and every folder above it, nearest first, both as written and resolved, so a symlinked file inside
+    a skill and a skill folder that is a symlink both count. Every level is kept: a skill can nest a file deep."""
+    forms = [pathlib.Path(os.path.normpath(str(path)))]
+    try:
+        forms.append(path.resolve())
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return [[f, *f.parents] for f in forms]
+
+
+def _ancestors(path: pathlib.Path) -> dict:
+    """(device, inode) -> folder, for the path and every folder above it (see _forms)."""
+    out: dict = {}
+    for chain in _forms(path):
+        for a in chain:
+            key = _id(a)
+            if key is not None:
+                out.setdefault(key, a)
+    return out
+
+
+def _children(base: pathlib.Path) -> list[pathlib.Path]:
+    try:
+        return sorted(base.iterdir())
+    except OSError:
+        return []
+
+
+def _owner(path: pathlib.Path, workdir: pathlib.Path):
+    """The skill folder, command file or folder, or plugin that `path` is in or is, among the places Claude Code
+    loads skills from; "above" when it is a folder above them that Grep would search; None otherwise.
+    A place that holds the project folder or the home folder is never a skill: a project could otherwise make
+    every read ask by linking a skill folder to "/"."""
+    ids = _ancestors(path)
+    if not ids:
+        return None
+    home = {*_ancestors(workdir), *_ancestors(pathlib.Path.home())}
+
+    def holds(place: pathlib.Path) -> bool:
+        key = _id(place)
+        return key is not None and key in ids and key not in home
+
+    projects = _project_dirs()
+    skill_bases = [CLAUDE / "skills", *(p / ".claude" / "skills" for p in projects),
+                   *_children(CLAUDE / "skills" / "synced")]
+    for base in skill_bases:
+        for child in _children(base):
+            if _skill_md(child) is not None and holds(child):  # a folder without a SKILL.md is not a skill
+                return child
+    command_bases = [CLAUDE / "commands", *(p / ".claude" / "commands" for p in projects)]
+    for base in command_bases:
+        for root in [base, *(c for c in _children(base) if c.is_symlink())]:
+            if not holds(root):
+                continue
+            key = _id(root)
+            for chain in _forms(path):  # climb the form of the path that goes through the commands folder
+                ids_up = [_id(a) for a in chain]
+                if key not in ids_up:
+                    continue
+                for here in chain[1 if not path.is_dir() else 0:ids_up.index(key) + 1]:
+                    if _skill_md(here) is not None:  # the command folder with a SKILL.md that holds it
+                        return here
+                break
+            return path if path.is_dir() or path.suffix.lower() == ".md" else None
+    roots = sorted(plugin_roots())
+    for root in roots:
+        if holds(root):
+            return root
+    # a folder above them: ~/.claude, ~/.claude/plugins/cache/<marketplace>, a project's .claude
+    here = _id(path)
+    if here is not None and here not in home and path.is_dir():
+        places = [*skill_bases, *command_bases, CLAUDE / "plugins" / "cache", *roots]
+        if any(here in _ancestors(b) for b in places if _id(b) is not None):
+            return "above"
+    return None
+
+
+def read_tool(payload: dict, tool: str) -> None:
+    """PreToolUse on Read or Grep: a file of a skill you have not allowed puts its text in front of Claude
+    without the review. Asks first, unless that version is allowed or under a trusted path. When the check cannot
+    tell whether the path is a skill's, the read goes ahead: blocking every read would stop Claude working."""
+    tool_input = payload.get("tool_input")
+    raw = tool_input.get(READ_TOOLS[tool]) if isinstance(tool_input, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        return  # Grep without a path searches the working folder: not looked at (see Limits)
+    cwd = pathlib.Path(str(payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()))
+    project = pathlib.Path(os.environ.get("CLAUDE_PROJECT_DIR") or cwd)  # not the cwd, which Claude can move
+    try:
+        path = pathlib.Path(os.path.expanduser(raw.strip()))
+        if not path.is_absolute():
+            path = cwd / path
+        target = _owner(path, project)
+    except Exception:
+        return
+    if target is None:
+        return
+    verb = "Reading" if tool == "Read" else "Searching"
+    if target == "above":
+        _ask(f"skill-guard: '{_show(str(path), 120)}' holds skill folders, and skills you have not allowed may be "
+             f"among them. {verb} it puts their text in front of Claude without the review. Allow only if you "
+             "trust them.")
+        return
+    if _trusted(target):
+        return
+    info = inspect(target)
+    state = _load(STATE)
+    if info["complete"] and any(isinstance(v, dict) and (v.get("sha") == info["sha"] or info["sha"] in (
+            v.get("parts") if isinstance(v.get("parts"), list) else [])) for k, v in state.items() if k != PENDING):
+        return
+    _ask(f"skill-guard: '{_show(str(path), 120)}' is part of {_source(target)}, which you have not allowed "
+         f"(sha256 {info['sha'][:12]}). {verb} it puts its text in front of Claude without the review. "
+         "Allow only if you trust it; each read asks again. To see what the skill does and allow it, "
+         "ask Claude to use it.")
+
+
 def main(payload: dict) -> None:
     if not os.environ.get("CLAUDE_PROJECT_DIR") and payload.get("cwd"):
         os.environ["CLAUDE_PROJECT_DIR"] = str(payload["cwd"])
@@ -1216,6 +1345,9 @@ def main(payload: dict) -> None:
         return
     if event == "UserPromptExpansion":
         typed_command(payload)
+        return
+    if event == "PreToolUse" and payload.get("tool_name") in READ_TOOLS:
+        read_tool(payload, str(payload["tool_name"]))
         return
     if payload.get("tool_name", "Skill") != "Skill":
         return
@@ -1288,4 +1420,7 @@ if __name__ == "__main__":
             _block_typed(f"skill-guard could not check this command ({type(exc).__name__}), so it was not run.")
         elif _event == "PreToolUse" and _tool == "Skill":
             _ask(f"skill-guard could not check this skill ({type(exc).__name__}). Allow it only if you trust it.")
+        elif _event == "PreToolUse" and _tool in READ_TOOLS:
+            _ask(f"skill-guard could not check this skill's file ({type(exc).__name__}). "
+                 "Allow it only if you trust that skill.")
     sys.exit(0)
