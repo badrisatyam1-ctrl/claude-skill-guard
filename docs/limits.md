@@ -11,7 +11,9 @@ What skill-guard does not cover, and where its checks stop. Wherever the checks 
 - So a typed skill you have not allowed stops in `claude -p`, where each run is a new session unless it resumes one. Without a session id, typing it again never allows it.
 - A typed skill that could not be read in full, or whose files are not found, runs once and is shown again next time. Its load commands may run for two minutes in that session.
 - Claude reading a skill's files with `Read` or `Grep` asks first, but the same text can still be read another way: `cat` in Bash, `Glob` for the names, or a `Grep` with no path.
-- A `Grep` over a folder that also holds the working folder or your home folder, such as `~`, is not asked about. A skill folder that holds either of them is not guarded on reads, so a project cannot make every read ask.
+- A `Grep` over a folder that also holds the project folder or your home folder, such as `~`, is not asked about. A skill folder that holds either of them is not guarded on reads, so a project cannot make every read ask.
+- Skill folders added with `--add-dir`, and skills your organisation manages, are not checked on reads. A symlink deeper inside a commands folder is checked only through its path in that folder.
+- A skill folder that is a symlink makes reads of its target folder ask, by any path, since they are the skill's files.
 - That check covers the places skills load from. Copies elsewhere, such as a marketplace's own folder under `~/.claude/plugins/marketplaces`, or a skill nested in a project subfolder, are read without asking.
 - If that check cannot tell whether a path is a skill's, or times out, the read goes ahead: blocking every read would stop Claude working. Once it knows the skill, a failure asks.
 - A skill that cannot be read in full asks on every read, and each of those reads waits for the check, up to about 4.5 seconds.

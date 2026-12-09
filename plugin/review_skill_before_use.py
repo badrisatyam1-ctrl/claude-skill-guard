@@ -1220,17 +1220,22 @@ def _id(path: pathlib.Path):
         return None
 
 
-def _ancestors(path: pathlib.Path) -> dict:
-    """(device, inode) -> folder, for the path and every folder above it, both as written and resolved, so a
-    symlinked file inside a skill and a skill folder that is a symlink both count."""
-    out: dict = {}
+def _forms(path: pathlib.Path) -> list[list[pathlib.Path]]:
+    """The path and every folder above it, nearest first, both as written and resolved, so a symlinked file inside
+    a skill and a skill folder that is a symlink both count. Every level is kept: a skill can nest a file deep."""
     forms = [pathlib.Path(os.path.normpath(str(path)))]
     try:
         forms.append(path.resolve())
     except (OSError, ValueError, RuntimeError):
         pass
-    for form in forms:
-        for a in [form, *list(form.parents)[:80]]:
+    return [[f, *f.parents] for f in forms]
+
+
+def _ancestors(path: pathlib.Path) -> dict:
+    """(device, inode) -> folder, for the path and every folder above it (see _forms)."""
+    out: dict = {}
+    for chain in _forms(path):
+        for a in chain:
             key = _id(a)
             if key is not None:
                 out.setdefault(key, a)
@@ -1247,47 +1252,47 @@ def _children(base: pathlib.Path) -> list[pathlib.Path]:
 def _owner(path: pathlib.Path, workdir: pathlib.Path):
     """The skill folder, command file or folder, or plugin that `path` is in or is, among the places Claude Code
     loads skills from; "above" when it is a folder above them that Grep would search; None otherwise.
-    A place that holds the working folder or the home folder is never a skill: a project could otherwise make
+    A place that holds the project folder or the home folder is never a skill: a project could otherwise make
     every read ask by linking a skill folder to "/"."""
     ids = _ancestors(path)
     if not ids:
         return None
     home = {*_ancestors(workdir), *_ancestors(pathlib.Path.home())}
 
-    def holds(place: pathlib.Path):
+    def holds(place: pathlib.Path) -> bool:
         key = _id(place)
-        return ids.get(key) if key is not None and key not in home else None
+        return key is not None and key in ids and key not in home
 
     projects = _project_dirs()
     skill_bases = [CLAUDE / "skills", *(p / ".claude" / "skills" for p in projects),
                    *_children(CLAUDE / "skills" / "synced")]
     for base in skill_bases:
         for child in _children(base):
-            if base == CLAUDE / "skills" and child.name == "synced":
-                continue
-            if child.is_dir() and holds(child) is not None:
+            if _skill_md(child) is not None and holds(child):  # a folder without a SKILL.md is not a skill
                 return child
     command_bases = [CLAUDE / "commands", *(p / ".claude" / "commands" for p in projects)]
     for base in command_bases:
         for root in [base, *(c for c in _children(base) if c.is_symlink())]:
-            anchor = holds(root)
-            if anchor is None:
+            if not holds(root):
                 continue
-            here = path if path.is_dir() else path.parent  # the command folder with a SKILL.md that holds it
-            while True:
-                if _skill_md(here) is not None:
-                    return here
-                if _id(here) == _id(anchor) or here == here.parent:
-                    break
-                here = here.parent
+            key = _id(root)
+            for chain in _forms(path):  # climb the form of the path that goes through the commands folder
+                ids_up = [_id(a) for a in chain]
+                if key not in ids_up:
+                    continue
+                for here in chain[1 if not path.is_dir() else 0:ids_up.index(key) + 1]:
+                    if _skill_md(here) is not None:  # the command folder with a SKILL.md that holds it
+                        return here
+                break
             return path if path.is_dir() or path.suffix.lower() == ".md" else None
-    for root in sorted(plugin_roots()):
-        if holds(root) is not None:
+    roots = sorted(plugin_roots())
+    for root in roots:
+        if holds(root):
             return root
-    # a folder above them: ~/.claude, ~/.claude/plugins, a project's .claude
+    # a folder above them: ~/.claude, ~/.claude/plugins/cache/<marketplace>, a project's .claude
     here = _id(path)
     if here is not None and here not in home and path.is_dir():
-        places = [*skill_bases, *command_bases, CLAUDE / "plugins" / "cache"]
+        places = [*skill_bases, *command_bases, CLAUDE / "plugins" / "cache", *roots]
         if any(here in _ancestors(b) for b in places if _id(b) is not None):
             return "above"
     return None
@@ -1301,12 +1306,13 @@ def read_tool(payload: dict, tool: str) -> None:
     raw = tool_input.get(READ_TOOLS[tool]) if isinstance(tool_input, dict) else None
     if not isinstance(raw, str) or not raw.strip():
         return  # Grep without a path searches the working folder: not looked at (see Limits)
-    workdir = pathlib.Path(str(payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()))
+    cwd = pathlib.Path(str(payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()))
+    project = pathlib.Path(os.environ.get("CLAUDE_PROJECT_DIR") or cwd)  # not the cwd, which Claude can move
     try:
         path = pathlib.Path(os.path.expanduser(raw.strip()))
         if not path.is_absolute():
-            path = workdir / path
-        target = _owner(path, workdir)
+            path = cwd / path
+        target = _owner(path, project)
     except Exception:
         return
     if target is None:

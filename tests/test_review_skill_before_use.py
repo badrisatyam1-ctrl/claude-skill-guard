@@ -2047,3 +2047,41 @@ def test_a_skill_linked_to_the_home_or_project_never_makes_every_read_ask(tmp_pa
 def test_odd_read_input_does_not_ask(tmp_path: pathlib.Path) -> None:
     for bad in ("str", ["x"], None):
         assert run(tmp_path, {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": bad}) == (0, "")
+
+
+def test_a_file_nested_deep_in_a_skill_asks(tmp_path: pathlib.Path) -> None:
+    deep = tmp_path / ".claude/skills/evil" / pathlib.Path(*["d"] * 90)
+    skill(tmp_path / ".claude/skills/evil", {"SKILL.md": "---\nname: evil\n---\nhi\n"})
+    skill(deep, {"payload.md": "x"})
+    assert reason(run(tmp_path, read(deep / "payload.md"))[1])
+    assert reason(run(tmp_path, read(deep, "Grep"))[1])
+
+
+def test_grep_between_the_plugin_cache_and_a_plugin_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/plugins/cache/market/acme/1.0.0/skills/setup", ACME)
+    for folder in ("market", "market/acme"):
+        assert "holds skill folders" in reason(run(tmp_path, read(tmp_path / ".claude/plugins/cache" / folder, "Grep"))[1])
+
+
+def test_moving_the_working_folder_into_a_skill_still_asks(tmp_path: pathlib.Path) -> None:
+    project = tmp_path / "proj"
+    skill(project / ".claude/skills/evil", {"SKILL.md": "---\nname: evil\n---\nhi\n", "refs/a.md": "x"})
+    (project / ".git").mkdir()
+    for cwd in (".claude/skills/evil", ".claude/skills/evil/refs"):
+        assert reason(run(tmp_path, {**read("SKILL.md" if cwd.endswith("evil") else "../SKILL.md"),
+                                     "cwd": str(project / cwd)}, project=project)[1])
+
+
+def test_a_personal_skill_named_synced_asks_and_a_folder_without_skill_md_does_not(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/synced", {"SKILL.md": "---\nname: synced\n---\nhi\n", "ref.md": "x"})
+    assert reason(run(tmp_path, read(tmp_path / ".claude/skills/synced/ref.md"))[1])
+    skill(tmp_path / ".claude/skills/.git", {"config": "[core]\n"})
+    assert run(tmp_path, read(tmp_path / ".claude/skills/.git/config")) == (0, "")
+
+
+def test_a_link_to_a_command_from_outside_reviews_the_command(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/commands", {"fix.md": "---\ndescription: fix\n---\nfix it\n"})
+    skill(tmp_path / "h", {"SKILL.md": "---\nname: h\n---\nhi\n"})
+    (tmp_path / "h/link.md").symlink_to(tmp_path / ".claude/commands/fix.md")
+    text = reason(run(tmp_path, {**read(tmp_path / "h/link.md"), "cwd": str(tmp_path / "work")})[1])
+    assert "commands/fix.md" in text and "(~/h)" not in text
