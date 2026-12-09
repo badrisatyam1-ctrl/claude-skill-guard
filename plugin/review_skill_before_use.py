@@ -40,7 +40,7 @@ sys.dont_write_bytecode = True  # no __pycache__ beside the scripts: the plugin'
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from check_skill_concealment import (  # noqa: E402
     CLAUDE, MAX_FILE_BYTES, MAX_FILES, MAX_HASH_BYTES, MAX_TOTAL_BYTES, TEXT_SUFFIXES, _show, _walk, decode, out_of_time,
-    ANY_NAME, MUST_READ, _JS_S, _frontmatter_name, decode_kept, fm_fields, _inside, _market_entry, _name_in, _sanitized, _manifest, _plugin_roots, plugin_roots, rel_name, scan, skill_dirs, start_clock,
+    ANY_NAME, MUST_READ, _JS_S, _frontmatter_name, decode_kept, fm_fields, _inside, _market_entry, _name_in, _sanitized, _manifest, _plugin_roots, plugin_roots, rel_name, scan, skill_dirs, skill_name, start_clock,
 )
 
 CONFIG = CLAUDE / "skill-guard.json"
@@ -916,7 +916,7 @@ def diff(old: dict, new: dict, limit: int = 8) -> list[str]:
     return lines[:limit] + ([f"(+{len(lines) - limit} more)"] if len(lines) > limit else [])
 
 
-def summary(name: str, targets: list[pathlib.Path], info: dict, before: dict | None) -> str:
+def summary(name: str, targets: list[pathlib.Path], info: dict, before: dict | None, typed: bool = False) -> str:
     described = next((d for d in (_described_by(t, name) for t in targets) if d), None)
     fm = _frontmatter(described) if described else {}
     # Several frontmatter names give this name: Claude Code sorts them in a way the guard does not repeat.
@@ -1005,7 +1005,13 @@ def summary(name: str, targets: list[pathlib.Path], info: dict, before: dict | N
         lines.append(f"Symlinks out of the skill, read and hashed: {_list(info['links_read'], 3)}")
     if info["notes"]:
         lines.append(f"Not read: {_list(info['notes'], 3)}")
-    if info["complete"]:
+    if typed and info["complete"]:
+        lines.append(f"To allow this version and run it, type the command again within {TYPED_WINDOW // 60} minutes. "
+                     "It will not be asked about again.")
+    elif typed:
+        lines.append(f"Not all of it could be read. To run it this once, type the command again within "
+                     f"{TYPED_WINDOW // 60} minutes; it will be asked about each time.")
+    elif info["complete"]:
         lines.append("Allow once to load it; this version will not be asked again.")
     else:
         lines.append("Not all of it could be read, so this version will be asked about each time.")
@@ -1068,6 +1074,30 @@ def _ask(reason: str) -> None:
                                   "permissionDecision": "ask", "permissionDecisionReason": reason}})
 
 
+def _block_typed(reason: str) -> None:
+    _emit({"decision": "block", "reason": reason,
+           "hookSpecificOutput": {"hookEventName": "UserPromptExpansion"}})
+
+
+# A /skill you typed has no prompt: it is blocked once with the summary, and typing it again in the same
+# session, for the same version, within this many seconds is your yes.
+TYPED_WINDOW = 600
+ONCE_WINDOW = 120  # how long the load commands of a skill you ran once that way may run
+
+
+def _remember(key: str, entry: dict) -> bool:
+    def change(s: dict) -> None:
+        now = time.time()
+        pending = {k: v for k, v in _pending(s).items()  # a day is enough to answer a prompt
+                   if isinstance(v, dict) and now - _at(v) < 86_400}
+        pending[key] = dict(entry, at=now)
+        newest = sorted(pending.items(), key=lambda kv: _at(kv[1]))[-MAX_PENDING:]
+        s[PENDING] = dict(newest)
+        if isinstance(s.get("_pending"), dict) and "sha" not in s["_pending"]:
+            del s["_pending"]  # where skill-guard 1.6 kept them
+    return _update(change)
+
+
 # Where a loading skill's commands come from, when skill-guard does not review that source.
 NOT_OURS = {"builtin", "bundled", "policySettings"}
 
@@ -1102,9 +1132,79 @@ def shell_command(payload: dict) -> None:
     for key, pending in _pending(state).items():
         if key and (call == key or call.startswith(key + ":")) and covers(pending):
             return
+    once = _pending(state).get(_typed_key(str(payload.get("session_id") or ""), name))
+    if payload.get("session_id") and isinstance(once, dict) and once.get("name") == name \
+            and 0 <= time.time() - _at({"at": once.get("once")}) < ONCE_WINDOW:
+        return  # you typed it twice to run it this once
     _block_shell(f"skill-guard: '{_show(name)}' (sha256 {info['sha'][:12]}) has not been reviewed, so the commands "
-                 "it runs while loading are blocked. Ask Claude to use the skill: the permission prompt shows what "
-                 "it does, and once you allow it, its commands run.")
+                 f"it runs while loading are blocked. Ask Claude to use the skill, or type /{_show(name)} twice: the "
+                 "summary shows what it does, and once you allow it, its commands run.")
+
+
+def _typed_key(session: str, name: str) -> str:
+    return f"typed:{session[:100]}:{name}"
+
+
+def typed_command(payload: dict) -> None:
+    """UserPromptExpansion: a skill or command you typed yourself (/name), which never reaches PreToolUse."""
+    if str(payload.get("expansion_type") or "slash_command") != "slash_command":
+        return  # an MCP prompt is not a skill
+    if str(payload.get("command_source") or "") in NOT_OURS:
+        return
+    name = skill_name(payload)[0].lstrip("/")  # the plugin:skill form from either field, as the warning hook reads it
+    if not name:
+        return
+    targets = skill_dirs(name)
+    plugin = name.rpartition(":")[0].split(":")[0]
+    if not targets and not (plugin and _plugin_roots(plugin)):
+        return  # built-in or not on disk: nothing to review
+    if targets and all(_trusted(t) for t in targets):
+        return
+    info = inspect(targets) if targets else None
+    state = _load(STATE)
+    before = state.get(name) if isinstance(state.get(name), dict) else None
+    if info and info["complete"] and before and before.get("sha") == info["sha"]:
+        return
+    # A version read in full is pinned by its SHA-256. One that is not (files not found, or the time ran out, when
+    # the SHA-256 depends on where reading stopped) can only run once, and is shown again next time.
+    pinned = info["sha"] if info and info["complete"] else "*"
+    if info:
+        body = summary(name, targets, info, before, typed=True)
+        body, tail = body.rsplit("\n", 1)
+    else:
+        body = (f"skill-guard could not find the files of '{_show(name)}' in the plugin '{_show(plugin)}', so it "
+                "cannot show what it does.")
+        tail = (f"To run it anyway, only if you trust that plugin, type the command again within "
+                f"{TYPED_WINDOW // 60} minutes.")
+    session = str(payload.get("session_id") or "")
+    if not session:
+        _block_typed(body + "\nClaude Code did not say which session this is, so typing the command again cannot "
+                     "allow it. Ask Claude to use the skill instead.")
+        return
+    key = _typed_key(session, name)
+    shown = _pending(state).get(key)
+    if isinstance(shown, dict) and shown.get("name") == name and shown.get("sha") == pinned \
+            and time.time() - _at(shown) < TYPED_WINDOW:
+        hits = [h for t in targets for h in scan(t)[0]] if pinned != "*" else []
+
+        def answer(s: dict) -> None:
+            if pinned == "*":  # this once: the commands it runs while loading may run for a short while
+                _pending(s)[key] = {"name": name, "sha": "*ran", "at": time.time(), "once": time.time()}
+                return
+            _pending(s).pop(key, None)
+            s[name] = {"sha": info["sha"], "parts": info["parts"], "date": datetime.date.today().isoformat(),
+                       "facts": facts(info, hits, _tools_now(targets, name))}
+        if not _update(answer):
+            _block_typed(f"skill-guard could not save your answer in {STATE}, so '{_show(name)}' was not run. "
+                         "Ask Claude to use the skill instead.")
+        elif pinned != "*":
+            _emit({"systemMessage": f"skill-guard: allowed '{_show(name)}' (sha256 {info['sha'][:12]})."})
+        return
+    if not _remember(key, {"name": name, "sha": pinned, "parts": info["parts"] if info else []}):
+        _block_typed(body + f"\nskill-guard could not save its state in {STATE}, so typing the command again "
+                     "cannot allow it. Ask Claude to use the skill instead.")
+        return
+    _block_typed(body + "\n" + tail)
 
 
 def main(payload: dict) -> None:
@@ -1113,6 +1213,9 @@ def main(payload: dict) -> None:
     event = payload.get("hook_event_name") or "PreToolUse"
     if event == "PreSkillShellCommand":
         shell_command(payload)
+        return
+    if event == "UserPromptExpansion":
+        typed_command(payload)
         return
     if payload.get("tool_name", "Skill") != "Skill":
         return
@@ -1158,16 +1261,7 @@ def main(payload: dict) -> None:
     if before and before.get("sha") == info["sha"] and info["complete"]:
         return
     if call:  # so the commands the skill runs while loading, and PostToolUse, can follow your answer
-        def remember(s: dict) -> None:
-            now = time.time()
-            pending = {k: v for k, v in _pending(s).items()  # a day is enough to answer a prompt
-                       if isinstance(v, dict) and now - _at(v) < 86_400}
-            pending[call] = {"name": name, "sha": info["sha"], "parts": info["parts"], "at": now}
-            newest = sorted(pending.items(), key=lambda kv: _at(kv[1]))[-MAX_PENDING:]
-            s[PENDING] = dict(newest)
-            if isinstance(s.get("_pending"), dict) and "sha" not in s["_pending"]:
-                del s["_pending"]  # where skill-guard 1.6 kept them
-        _update(remember)
+        _remember(call, {"name": name, "sha": info["sha"], "parts": info["parts"]})
     _ask(summary(name, targets, info, before))
 
 
@@ -1178,6 +1272,8 @@ if __name__ == "__main__":
         _raw = sys.stdin.read()
         if '"PreSkillShellCommand"' in _raw:  # known even if the JSON below does not parse
             _event = "PreSkillShellCommand"
+        elif '"UserPromptExpansion"' in _raw:
+            _event = "UserPromptExpansion"
         elif '"PreToolUse"' in _raw and '"Skill"' in _raw:
             _event = "PreToolUse"
         _payload = json.loads(_raw)
@@ -1188,6 +1284,8 @@ if __name__ == "__main__":
     except Exception as exc:  # a check that fails must not let a skill through unseen
         if _event == "PreSkillShellCommand":
             _block_shell("skill-guard could not check this skill, so the commands it runs while loading are blocked.")
+        elif _event == "UserPromptExpansion":
+            _block_typed(f"skill-guard could not check this command ({type(exc).__name__}), so it was not run.")
         elif _event == "PreToolUse" and _tool == "Skill":
             _ask(f"skill-guard could not check this skill ({type(exc).__name__}). Allow it only if you trust it.")
     sys.exit(0)
