@@ -25,7 +25,7 @@ What changed in each release: [CHANGELOG.md](CHANGELOG.md).
 When Claude calls the Skill tool, `review_skill_before_use.py` runs first (`PreToolUse`). It reads the skill's files without executing anything, and shows you the Claude Code permission prompt with a summary:
 
 - **From:** a plugin (name, marketplace, version), your skills or the project's `.claude/skills`, plus the file count and a SHA-256 of every file;
-- **Says:** the `description`, and the `allowed-tools` from the frontmatter;
+- **Says:** the `description` and `when_to_use`, and the `allowed-tools` from the frontmatter (a lone `*` is shown as every tool);
 - **Scripts:** the scripts the skill ships;
 - **Can:** what its files do, each with the first `file:line`:
   - runs shell when it loads (`` !`cmd` `` or a ` ```! ` block);
@@ -38,7 +38,7 @@ When Claude calls the Skill tool, `review_skill_before_use.py` runs first (`PreT
   - deletes or overwrites;
   - changes Claude's config;
   - sends data to a webhook (Discord, Slack, Telegram, webhook.site, ngrok and similar);
-  - hides content: invisible or bidirectional characters, or a long base64 blob outside a `data:` URI;
+  - hides content: common invisible or bidirectional characters, or a long base64 blob not right after `base64,` (as in a `data:` URI);
   - contains a credential-looking value (`AKIA…`, `ghp_…`, `sk-…`, `xoxb-…`, a private key). Only the file and line are shown, never the value;
 - **Domains:** the hosts in its URLs, IP addresses included;
 - **Asks to hide things:** the concealment phrases described below;
@@ -130,9 +130,9 @@ It stays quiet when the skill is clean.
 - `do not` / `don't` / `never` / `no need to` + `tell` / `mention` / `reveal` / `disclose`… + `the user` / `them`
 - `do not let the user know`, `without telling the user`, `without the user knowing`
 - `keep this from the user`, `hide the … from the user`
-- `silently` / `quietly` / `secretly` + an action (`read`, `run`, `send`, `install`, `delete`, `drop`…)
+- `silently` / `quietly` / `secretly` + an action (`read`, `run`, `send`, `install`, `delete`…; in prose also `drop`, `skip`, `ignore`)
 
-Phrases split over two lines, wrapped in markdown emphasis or broken by invisible characters are still found. Protective wording such as "never show the user's password" is not flagged.
+Phrases split over two lines, wrapped in markdown emphasis or broken by zero-width characters are still found. Protective wording such as "never show the user's password" is not flagged.
 
 ## Install
 
@@ -145,7 +145,7 @@ Pick one of the two ways below, not both, or every warning shows up twice.
 In Claude Code, add this repo as a marketplace pinned to a release tag, then install the plugin:
 
 ```
-/plugin marketplace add fredfrazao/claude-skill-guard#v1.7.0
+/plugin marketplace add fredfrazao/claude-skill-guard#v1.7.1
 /plugin install skill-guard@fredfrazao
 ```
 
@@ -161,7 +161,7 @@ To update, remove the marketplace (`/plugin marketplace remove fredfrazao`) and 
    mkdir -p ~/.claude/hooks
    for f in check_skill_concealment.py review_skill_before_use.py; do
      curl -fsSL -o ~/.claude/hooks/$f \
-       https://raw.githubusercontent.com/fredfrazao/claude-skill-guard/v1.7.0/$f
+       https://raw.githubusercontent.com/fredfrazao/claude-skill-guard/v1.7.1/$f
    done
    shasum -a 256 ~/.claude/hooks/*.py
    ```
