@@ -10,7 +10,7 @@
 
 Small Claude Code hooks for skills you did not write:
 
-- **Ask before a skill loads.** Before Claude loads a skill, you see what it does and choose whether it runs. When a skill you allowed changes, you see what changed.
+- **Ask before a skill loads.** Before Claude loads a skill, you see what it does and choose whether it runs; reading its files first asks too. When a skill you allowed changes, you see what changed.
 - **Block commands at load.** A skill can run shell commands while it loads (`` !`cmd` ``). They run only for a version you allowed.
 - **Warn about hidden instructions.** When a skill tells Claude to hide something from you, you get a warning.
 

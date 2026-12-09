@@ -19,6 +19,7 @@ Ways a skill can still reach Claude without the prompt, most of them listed in [
 - A symlink that points outside the skill is followed and checked, within the same limits.
 - Skills that a git worktree loads from the main checkout are found and reviewed.
 - Plugins placed in `~/.claude/skills/` are reviewed as plugins, like the ones installed from a marketplace.
+- Reading the files of skills in folders added with `--add-dir`, in nested project folders or in managed settings asks too.
 
 ## Better detection and reading
 
