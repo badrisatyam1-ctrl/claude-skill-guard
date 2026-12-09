@@ -10,7 +10,9 @@ What skill-guard does not cover, and where its checks stop. Wherever the checks 
 - A skill you type yourself (`/skill`) has no prompt in Claude Code. It is stopped once with the summary, and typing it again within 10 minutes in the same session is your yes.
 - So a typed skill you have not allowed stops in `claude -p`, where each run is a new session unless it resumes one. Without a session id, typing it again never allows it.
 - A typed skill that could not be read in full, or whose files are not found, runs once and is shown again next time. Its load commands may run for two minutes in that session.
-- Claude can still open a skill's files with `Read`: the hook stops the skill loading, not its files being read.
+- Claude reading a skill's files with `Read` or `Grep` asks first, but the same text can still be read another way: `cat` in Bash, `Glob` for the names, or a `Grep` with no path or a folder above the skill.
+- That check covers the places skills load from. Copies elsewhere, such as a marketplace's own folder under `~/.claude/plugins/marketplaces`, or a skill nested in a project subfolder, are read without asking.
+- If that check breaks or times out, the read goes ahead: blocking every read would stop Claude working.
 - `allowed.json` can be changed by any program running as you, including a skill that has Bash. It records what you allowed; it is not a lock.
 
 ## What is hashed and read

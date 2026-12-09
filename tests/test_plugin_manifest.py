@@ -62,6 +62,8 @@ def test_plugin_hooks_ask_before_a_skill_loads() -> None:
     assert review in [h["args"] for h in hooks["PostToolUse"][0]["hooks"]]  # records the allowed version
     typed = [h for h in hooks["UserPromptExpansion"][0]["hooks"] if h["args"] == review]  # a /skill you type
     assert typed and typed[0]["onFailure"] == "block" and "matcher" not in hooks["UserPromptExpansion"][0]
+    reads = [e for e in hooks["PreToolUse"] if e["matcher"] == "Read|Grep"]  # a skill's files, read before review
+    assert reads and reads[0]["hooks"][0]["args"] == review and "onFailure" not in reads[0]["hooks"][0]
     assert (PLUGIN / "review_skill_before_use.py").is_file()
 
 

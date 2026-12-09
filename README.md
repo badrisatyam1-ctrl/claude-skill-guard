@@ -91,6 +91,14 @@ A skill you start with `/skill` or `/plugin:skill` never reaches the Skill tool,
 - A skill that could not be read in full runs once when you type it again, with its load commands for two minutes in that session. It is shown again next time.
 - In a non-interactive run (`claude -p`), each run is a new session unless it resumes one, so a typed skill you have not allowed is stopped.
 
+### When Claude reads a skill's files
+
+Claude can open a skill's files with `Read` or `Grep` instead of loading it, and their text reaches it without the review. So the same script also runs before `Read` and `Grep`, and asks first when the file belongs to a skill you have not allowed.
+
+- It covers the places Claude Code loads skills from: your skills and commands, the project's, synced skills and installed plugins. A skill folder that is a symlink is followed.
+- A version you allowed, or a skill under `trusted_paths`, is read without asking. Allowing a read records nothing.
+- The prompt is short: it names the skill and its SHA-256. To see the full summary first, ask Claude to use the skill.
+
 ## Block commands at load
 
 A skill's `SKILL.md` can contain `` !`cmd` ``: Claude Code runs that command while the skill loads and puts its output in the skill. These commands do not go through `PreToolUse`, so the prompt above does not cover them.
@@ -155,7 +163,7 @@ Pick one of the two ways below, not both, or every warning shows up twice.
 In Claude Code, add this repo as a marketplace pinned to a release tag, then install the plugin:
 
 ```
-/plugin marketplace add fredfrazao/claude-skill-guard#v1.8.0
+/plugin marketplace add fredfrazao/claude-skill-guard#v1.9.0
 /plugin install skill-guard@fredfrazao
 ```
 
@@ -171,7 +179,7 @@ To update, remove the marketplace (`/plugin marketplace remove fredfrazao`) and 
    mkdir -p ~/.claude/hooks
    for f in check_skill_concealment.py review_skill_before_use.py; do
      curl -fsSL -o ~/.claude/hooks/$f \
-       https://raw.githubusercontent.com/fredfrazao/claude-skill-guard/v1.8.0/plugin/$f
+       https://raw.githubusercontent.com/fredfrazao/claude-skill-guard/v1.9.0/plugin/$f
    done
    shasum -a 256 ~/.claude/hooks/*.py
    ```
@@ -189,6 +197,12 @@ To update, remove the marketplace (`/plugin marketplace remove fredfrazao`) and 
            "hooks": [
              { "type": "command", "command": "python3 ~/.claude/hooks/review_skill_before_use.py", "timeout": 15,
                "onFailure": "block" }
+           ]
+         },
+         {
+           "matcher": "Read|Grep",
+           "hooks": [
+             { "type": "command", "command": "python3 ~/.claude/hooks/review_skill_before_use.py", "timeout": 15 }
            ]
          }
        ],
@@ -225,6 +239,7 @@ To update, remove the marketplace (`/plugin marketplace remove fredfrazao`) and 
 
    - Without the `UserPromptExpansion` entries, skills you start yourself with `/` are neither reviewed nor checked for concealment phrases.
    - Without the `PreToolUse` entry you only get the warnings, never the prompt.
+   - Without the `Read|Grep` entry, Claude can read a skill's files before you allow it. It has no `onFailure`, so a check that breaks never stops Claude reading other files.
    - Without `review_skill_before_use.py` in `PostToolUse`, it asks every time.
    - Without the `PreSkillShellCommand` entry, commands a skill runs while loading are not checked. It needs Claude Code 2.1.332 or newer; older versions ignore it.
    - Without `"onFailure": "block"`, a check that crashes or times out lets the skill or its command through. It needs Claude Code 2.1.295 or newer.

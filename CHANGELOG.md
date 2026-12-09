@@ -2,6 +2,12 @@
 
 What changed in each release of claude-skill-guard. Each release on GitHub also lists the SHA-256 of the scripts.
 
+## 1.9.0 (2026-12-11)
+
+- **New: Claude reading a skill's files asks first.** Before `Read` or `Grep` on a file of a skill you have not allowed, you are asked, because its text would reach Claude without the review.
+- It covers your skills and commands, the project's, synced skills and installed plugins, also through a symlinked skill folder. An allowed version or a trusted path is read without asking.
+- The plugin adds a hook on `PreToolUse` for `Read|Grep`. If you installed by hand, add the new entry from the README.
+
 ## 1.8.0 (2026-12-09)
 
 - **New: a skill you type yourself (`/skill`) is reviewed too.** Claude Code has no prompt on that path, so a version you have not allowed is stopped once with the same summary. Typing the command again within 10 minutes, in the same session, allows that version and runs it.

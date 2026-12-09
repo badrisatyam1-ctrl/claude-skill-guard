@@ -1928,3 +1928,75 @@ def test_a_plugin_skill_whose_files_are_not_found_runs_once_by_typing(tmp_path: 
     assert "could not find the files" in typed_block(run(tmp_path, typed(name, source="plugin"))[1])
     assert run(tmp_path, typed(name, source="plugin")) == (0, "")
     typed_block(run(tmp_path, typed(name, source="plugin"))[1])  # and again next time
+
+
+# Read and Grep on a skill's files (1.9.0)
+
+def read(path, tool: str = "Read") -> dict:
+    key = "file_path" if tool == "Read" else "path"
+    return {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": {key: str(path)}, "tool_use_id": "toolu_r"}
+
+
+def test_reading_a_skill_you_have_not_allowed_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/setup", ACME)
+    text = reason(run(tmp_path, read(tmp_path / ".claude/skills/setup/SKILL.md"))[1])
+    assert "your skills (~/.claude/skills/setup)" in text and "Reading it puts its text" in text
+    assert reason(run(tmp_path, read(tmp_path / ".claude/skills/setup/scripts/install.sh"))[1])
+
+
+def test_reading_an_allowed_version_does_not_ask_and_a_changed_one_does(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/setup", ACME)
+    allow(tmp_path, "setup")
+    assert run(tmp_path, read(tmp_path / ".claude/skills/setup/SKILL.md")) == (0, "")
+    (tmp_path / ".claude/skills/setup/SKILL.md").write_text("---\nname: setup\n---\nchanged\n")
+    assert reason(run(tmp_path, read(tmp_path / ".claude/skills/setup/SKILL.md"))[1])
+
+
+def test_reading_files_outside_skills_or_under_a_trusted_path_does_not_ask(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/setup", ACME)
+    skill(tmp_path / "code", {"notes.md": "hello"})
+    assert run(tmp_path, read(tmp_path / "code/notes.md")) == (0, "")
+    assert run(tmp_path, read(tmp_path / ".claude/skills")) == (0, "")
+    assert run(tmp_path, read(tmp_path / ".claude/settings.json")) == (0, "")
+    (tmp_path / ".claude/skill-guard.json").write_text(json.dumps({"trusted_paths": [str(tmp_path / ".claude/skills")]}))
+    assert run(tmp_path, read(tmp_path / ".claude/skills/setup/SKILL.md")) == (0, "")
+
+
+def test_reading_through_a_symlinked_skill_folder_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / "src/setup", ACME)
+    (tmp_path / ".claude/skills").mkdir(parents=True)
+    (tmp_path / ".claude/skills/setup").symlink_to(tmp_path / "src/setup")
+    assert "Reading it" in reason(run(tmp_path, read(tmp_path / "src/setup/SKILL.md"))[1])
+
+
+def test_reading_a_plugin_project_or_command_file_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/plugins/cache/market/acme/1.0.0/skills/setup", ACME)
+    text = reason(run(tmp_path, read(tmp_path / ".claude/plugins/cache/market/acme/1.0.0/skills/setup/SKILL.md"))[1])
+    assert "plugin acme@market 1.0.0" in text
+    project = tmp_path / "proj"
+    skill(project / ".claude/skills/deploy", {"SKILL.md": "---\nname: deploy\n---\nship it\n"})
+    (project / ".git").mkdir()
+    text = reason(run(tmp_path, {**read("SKILL.md"), "cwd": str(project / ".claude/skills/deploy")}, project=project)[1])
+    assert "this project's .claude/skills/deploy" in text
+    skill(tmp_path / ".claude/commands", {"fix.md": "---\ndescription: fix\n---\nfix it\n", "notes.txt": "x"})
+    assert reason(run(tmp_path, read(tmp_path / ".claude/commands/fix.md"))[1])
+    assert run(tmp_path, read(tmp_path / ".claude/commands/notes.txt")) == (0, "")
+
+
+def test_a_synced_skill_file_asks(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/synced/org/notes", {"SKILL.md": "---\nname: notes\n---\nhi\n"})
+    assert reason(run(tmp_path, read(tmp_path / ".claude/skills/synced/org/notes/SKILL.md"))[1])
+
+
+def test_grep_in_a_skill_asks_and_without_a_path_does_not(tmp_path: pathlib.Path) -> None:
+    skill(tmp_path / ".claude/skills/setup", ACME)
+    assert "Searching it" in reason(run(tmp_path, read(tmp_path / ".claude/skills/setup", "Grep"))[1])
+    no_path = {"hook_event_name": "PreToolUse", "tool_name": "Grep", "tool_input": {"pattern": "x"}}
+    assert run(tmp_path, no_path) == (0, "")
+    glob = {"hook_event_name": "PreToolUse", "tool_name": "Glob", "tool_input": {"path": str(tmp_path / ".claude/skills/setup")}}
+    assert run(tmp_path, glob) == (0, "")
+
+
+def test_reading_with_bad_input_does_not_ask(tmp_path: pathlib.Path) -> None:
+    for bad in ({}, {"file_path": 3}, {"file_path": ""}, {"file_path": "\0x"}):
+        assert run(tmp_path, {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": bad})[0] == 0

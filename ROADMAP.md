@@ -16,7 +16,6 @@ This is a direction, not a commitment. If something here matters to you, or is m
 
 Ways a skill can still reach Claude without the prompt, most of them listed in [docs/limits.md](docs/limits.md).
 
-- Reading the files of a skill you haven't allowed, with `Read` or `Grep`, asks first.
 - A symlink that points outside the skill is followed and checked, within the same limits.
 - Skills that a git worktree loads from the main checkout are found and reviewed.
 - Plugins placed in `~/.claude/skills/` are reviewed as plugins, like the ones installed from a marketplace.
