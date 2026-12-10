@@ -274,9 +274,10 @@ def test_case_insensitive_skill_markdown_matches_python() -> None:
 
 
 @needs_node
-@pytest.mark.skipif(os.name == "nt", reason="Windows filesystems cannot store case-only duplicate names")
 def test_uppercase_skill_markdown_wins_over_case_variants(tmp_path: pathlib.Path) -> None:
     (tmp_path / "SKILL.md").write_text("---\ndescription: canonical\n---\n", encoding="utf-8")
+    if (tmp_path / "skill.md").exists():
+        pytest.skip("filesystem is case-insensitive; cannot store case-only duplicate names")
     (tmp_path / "skill.md").write_text("---\ndescription: fallback\n---\n", encoding="utf-8")
     result = js_result(tmp_path)
     assert result == python_result(tmp_path)
